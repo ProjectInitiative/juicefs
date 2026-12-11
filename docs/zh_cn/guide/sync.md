@@ -204,6 +204,8 @@ juicefs sync /media/ "username:password"@192.168.1.100:/backup/
 
 当使用 SFTP/SSH 协议时，如果没有指定密码，执行 sync 任务时会提示输入密码。如果希望显式指定用户名和密码，则需要用半角引号把用户名和密码括起来，用户名和密码之间用半角冒号分隔。
 
+SFTP 上传时，单个文件会并发发送多个写请求以降低网络延迟的影响，源数据长度未知时同样适用。这与 `--threads` 控制的文件级并发相互独立。使用 `--inplace` 时保持顺序写入，上传失败时目标文件只会保留已写入的前缀，而不会留下空洞。
+
 SFTP 远端路径支持以下格式：
 
 - 使用默认 SSH 端口：`username@host:/path`
@@ -227,6 +229,16 @@ juicefs mount -d redis://10.10.0.8:6379/1 /mnt/jfs
 juicefs sync --force-update s3://ABCDEFG:HIJKLMN@aaa.s3.us-west-1.amazonaws.com/movies/ /mnt/jfs/movies/
 ```
 
+### 对无序对象列表排序 {#external-sort}
+
+对于不按字典序列举对象的存储，例如 Ceph 或启用分层命名空间的 TOS，可以使用 `--external-sort-dir` 在本地对列表排序：
+
+```shell
+juicefs sync --external-sort-dir /data/juicefs-sync-sort SRC DST
+```
+
+该选项默认关闭。启用后会对源端和目标端的列表排序，列表超过内存排序缓冲区时，会在指定的本地目录中写入临时文件，请确保该目录有足够的可用空间。每次列表操作需要完成列举后才能处理排序结果，因此可能延迟开始复制的时间。
+
 ### 使用 checkpoint 断点续传 {#checkpoint}
 
 对于耗时较长的同步任务，可以通过 `--enable-checkpoint` 将同步进度保存到目标存储中，任务中断后可从最近一次 checkpoint 继续：
@@ -242,6 +254,8 @@ juicefs sync --enable-checkpoint --checkpoint-interval 30s SRC DST
 ```
 
 checkpoint 文件会以 `.juicefs-sync-checkpoint.<hash>.json` 这样的隐藏对象保存在目标存储中。同步任务成功结束后，JuiceFS 会自动删除该文件；如果进程中断、重启或存在同步失败的对象，checkpoint 会保留下来供下次运行继续使用。
+
+在[分布式同步](#distributed-sync)模式下，所有 worker 退出后，manager 会自行将失败的对象和未被确认完成的对象（例如失联 worker 手中的对象）重试一次。如果这些对象超过本次运行对象数的 20%，或者目标端是直接写入（使用了 `--inplace`，或者目标是直接写入的后端，如 GlusterFS、Ceph、WebDAV），则跳过重试，保留 checkpoint 供下次运行继续。后者是因为失联的 worker 可能仍在复制同样的对象，可能在重试成功后又留下不完整的对象。
 
 如果需要忽略已有 checkpoint，从头开始同步，可以使用 `--checkpoint-force-reset`：
 
@@ -434,7 +448,7 @@ juicefs sync --traffic-control-url http://10.0.0.1:8080/token s3://src/ s3://dst
 
 简单来说，用 `sync` 命令拷贝大文件时，进度条可能会迟迟不更新，如果担心命令未能正常工作，可以用其他手段对传输情况进行观测。
 
-`sync` 假定了使用场景是拷贝大量文件，因此进度的计算也是针对多个文件设计的：每一个文件完成了拷贝后，进度会更新一次。因此如果面对的都是大文件，单个文件的拷贝速度太慢，进度条就会变化缓慢，或者呈现卡死的状态。如果目的地端协议不支持 multipart upload（比如 `file`、`sftp`、`jfs`、`gluster` 协议头），单个文件会单线程进行复制，无法对大文件进行并发上传。可想而知，大文件 + 不支持 multipart upload，将会更容易出现进度条卡死的情况。
+`sync` 假定了使用场景是拷贝大量文件，因此进度的计算也是针对多个文件设计的：每一个文件完成了拷贝后，进度会更新一次。因此如果面对的都是大文件，单个文件的拷贝速度太慢，进度条就会变化缓慢，或者呈现卡死的状态。如果目的地端协议不支持 multipart upload（比如 `file`、`sftp`、`jfs`、`gluster` 协议头），单个文件使用一个复制任务；其中 SFTP 上传仍会在任务内部并发发送多个写请求，降低网络延迟的影响。可想而知，大文件 + 不支持 multipart upload，将会更容易出现进度条卡死的情况。
 
 如果你观察到进度不再变化，参考下列手段进行观测和排查：
 

@@ -75,24 +75,13 @@ func (d *filestore) String() string {
 }
 
 func (d *filestore) path(key string) (string, error) {
-	var p string
+	if err := CheckKey(key); err != nil {
+		return "", err
+	}
 	if strings.HasSuffix(d.root, dirSuffix) {
-		p = filepath.Join(d.root, key)
-	} else {
-		p = filepath.Clean(d.root + key)
+		return filepath.Join(d.root, key), nil
 	}
-
-	boundary := d.root
-	if !strings.HasSuffix(boundary, dirSuffix) {
-		boundary = filepath.Dir(boundary)
-	}
-
-	rel, err := filepath.Rel(boundary, p)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("object key %q escapes storage root %q", key, d.root)
-	}
-
-	return p, nil
+	return filepath.Clean(d.root + key), nil
 }
 
 func (d *filestore) Head(ctx context.Context, key string) (Object, error) {
@@ -324,7 +313,7 @@ func (d *filestore) List(ctx context.Context, prefix, marker, token, delimiter s
 	if delimiter != "/" {
 		return nil, false, "", notSupported
 	}
-	if _, err := d.path(prefix); err != nil {
+	if err := CheckKey(prefix); err != nil {
 		return nil, false, "", err
 	}
 	var dir string = d.root + prefix
@@ -334,7 +323,7 @@ func (d *filestore) List(ctx context.Context, prefix, marker, token, delimiter s
 		if !strings.HasSuffix(dir, dirSuffix) {
 			dir += dirSuffix
 		}
-	} else if marker == "" {
+	} else if marker == "" || marker < prefix {
 		obj, err := d.Head(ctx, prefix)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -343,6 +332,9 @@ func (d *filestore) List(ctx context.Context, prefix, marker, token, delimiter s
 			return nil, false, "", err
 		}
 		objs = append(objs, obj)
+		if len(objs) == int(limit) {
+			return generateListResult(objs, limit)
+		}
 	}
 	entries, err := readDirSorted(dir, followLink)
 	if err != nil {

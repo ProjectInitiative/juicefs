@@ -193,6 +193,8 @@ juicefs sync /media/ "username:password"@192.168.1.100:/backup/
 
 When using the SFTP/SSH protocol, if no password is specified, the sync task will prompt for the password. If you want to explicitly specify the username and password, you need to enclose them in double quotation marks, with a colon separating the username and password.
 
+SFTP uploads pipeline multiple write requests for each file to reduce the impact of network latency, including when the source size is unknown. This concurrency is separate from the file-level concurrency controlled by `--threads`. With `--inplace`, writes remain sequential so a failed upload leaves only a prefix of the data rather than holes.
+
 SFTP remote paths use the following formats:
 
 - Default SSH port: `username@host:/path`
@@ -209,6 +211,16 @@ By default, `juicefs sync` performs incremental synchronization. It only overwri
 
 For full synchronization (where all files are synchronized regardless of their presence on the destination path), use [`--force-update`](../reference/command_reference.mdx#sync).
 
+### Unordered object listings {#external-sort}
+
+For storages that do not list objects in lexicographic order, such as Ceph or TOS with hierarchical namespace enabled, use `--external-sort-dir` to sort the listings locally:
+
+```shell
+juicefs sync --external-sort-dir /data/juicefs-sync-sort SRC DST
+```
+
+This option is disabled by default. When enabled, it sorts both source and destination listings, using the specified local directory for temporary files when the listings exceed the in-memory sorting buffer. Ensure that the directory has enough free space. Each listing must finish before its sorted results can be processed, so synchronization may take longer to start.
+
 ### Resumable sync with checkpoint {#checkpoint}
 
 For long-running sync jobs, use `--enable-checkpoint` to save progress to the destination storage. This allows an interrupted job to resume from the latest checkpoint:
@@ -224,6 +236,8 @@ juicefs sync --enable-checkpoint --checkpoint-interval 30s SRC DST
 ```
 
 The checkpoint file is stored in the destination storage as a hidden object with a name like `.juicefs-sync-checkpoint.<hash>.json`. JuiceFS deletes it after the sync job completes successfully. If the process is interrupted, restarted, or exits with failed objects, the checkpoint is retained for the next run.
+
+In [cluster mode](#distributed-sync), after all workers exit, the manager retries once, by itself, the objects that failed or were never acknowledged (for example, held by a lost worker). If these objects exceed 20% of the objects in this run, or the destination is written in place (`--inplace`, or backends that write in place such as GlusterFS, Ceph, and WebDAV), the retry is skipped and the checkpoint is kept for the next run. The latter is because a lost worker may still be copying the same objects, and could leave a partial object after the retry succeeded.
 
 To ignore an existing checkpoint and start from scratch, use `--checkpoint-force-reset`:
 
@@ -424,7 +438,7 @@ If `--traffic-control-url` is set without `--bwlimit`, there is no local fallbac
 
 When using `sync` to transfer large files, the progress bar might move slowly or get stuck. If this happens, you can observe the progress using other methods.
 
-`sync` is designed for scenarios involving a large number of files. Its progress bar only updates when a file has been transferred. In a large file scenario, each file is transferred slowly, so the progress bar updates infrequently or even appears stuck. This is worse for destinations without multipart upload support (such as `file`, `sftp`, and `jfs` schemes), where each file is transferred using a single thread.
+`sync` is designed for scenarios involving a large number of files. Its progress bar only updates when a file has been transferred. In a large file scenario, each file is transferred slowly, so the progress bar updates infrequently or even appears stuck. This is worse for destinations without multipart upload support (such as `file`, `sftp`, and `jfs` schemes), where each file uses a single copy task. SFTP uploads still pipeline multiple write requests within that task to reduce the impact of network latency.
 
 If you notice the progress bar is not changing, use the methods below for monitoring and troubleshooting:
 

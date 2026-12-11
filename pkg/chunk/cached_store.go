@@ -900,6 +900,9 @@ func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.
 		}
 	}
 	store.bcache = newCacheManager(&config, reg, func(key, fpath string, force bool) bool {
+		if !store.conf.Writeback {
+			return false
+		}
 		if fi, err := os.Stat(fpath); err == nil {
 			return store.addDelayedStaging(key, fpath, fi.ModTime(), force)
 		} else {
@@ -1264,6 +1267,14 @@ func (store *cachedStore) FillCache(id uint64, size uint32, parts []Range) error
 		if size == 0 || size > store.conf.BlockSize {
 			logger.Warnf("Invalid size: %s %d", k, size)
 			continue
+		}
+		if shared, e := store.group.TryPiggyback(k); shared != nil {
+			if e == nil {
+				store.bcache.cache(k, shared, true, !store.conf.OSCache)
+				shared.Release()
+				continue
+			}
+			shared.Release()
 		}
 		p := NewOffPage(size)
 		if e := store.load(context.TODO(), k, p, true, true); e != nil {
