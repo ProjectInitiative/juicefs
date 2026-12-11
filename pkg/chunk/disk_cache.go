@@ -343,23 +343,36 @@ func (cache *diskCache) isFull(usage DiskFreeRatio, stage bool) bool {
 
 func (cache *diskCache) checkFreeSpace() {
 	for cache.available() {
-		usage := cache.curFreeRatio()
-		cache.stageFull = cache.isFull(usage, true)
-		cache.rawFull = cache.isFull(usage, false)
-		if cache.rawFull && cache.keys.name() != EvictionNone {
-			logger.Tracef("Cleanup cache when check free space (%s): free ratio (%d%%), space usage (%d%%), inodes usage (%d%%)", cache.dir, int(cache.freeRatio*100), int(usage.br*100), int(usage.fr*100))
-			cache.Lock()
-			cache.cleanupFull()
-			cache.Unlock()
-			usage = cache.curFreeRatio()
-			cache.rawFull = cache.isFull(usage, false)
-		}
-		if cache.rawFull {
-			cache.uploadStaging()
-		}
+		cache.checkFreeSpaceOnce()
 		time.Sleep(time.Second)
 	}
 	logger.Infof("stop checkFreeSpace at %s", cache.dir)
+}
+
+// checkFreeSpaceOnce performs one sweep of the background free-space loop:
+// refresh the full flags and evict when a limit is exceeded. Eviction fires
+// on the free-space floor (rawFull) AND on cache size / max items (full()):
+// the add()-time eviction alone cannot shrink a cache that grew beyond its
+// limits without new adds — e.g. after rescanning a pre-existing cache dir,
+// or after setLimitByFreeRatio lowers capacity on a fuller partition
+// (observed in the field as caches at 230-298 GiB on 84-90% partitions with
+// blockcache_evicts stuck at 0). Returns the (possibly refreshed) usage.
+func (cache *diskCache) checkFreeSpaceOnce() DiskFreeRatio {
+	usage := cache.curFreeRatio()
+	cache.stageFull = cache.isFull(usage, true)
+	cache.rawFull = cache.isFull(usage, false)
+	cache.Lock()
+	if (cache.rawFull || cache.full()) && cache.keys.name() != EvictionNone {
+		logger.Tracef("Cleanup cache when check free space (%s): free ratio (%d%%), space usage (%d%%), inodes usage (%d%%)", cache.dir, int(cache.freeRatio*100), int(usage.br*100), int(usage.fr*100))
+		cache.cleanupFull()
+		usage = cache.curFreeRatio()
+		cache.rawFull = cache.isFull(usage, false)
+	}
+	cache.Unlock()
+	if cache.rawFull {
+		cache.uploadStaging()
+	}
+	return usage
 }
 
 func (cache *diskCache) cleanupExpire() {

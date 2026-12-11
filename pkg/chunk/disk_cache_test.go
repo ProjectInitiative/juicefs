@@ -500,3 +500,63 @@ func TestSpaceToFreeNoAction(t *testing.T) {
 		require.Equal(t, 0, uploadCount, "should not upload when disk has enough free space and inodes")
 	})
 }
+
+// TestEvictOnCapacitySweep proves the background free-space sweep evicts on
+// the cache-size limit even with no new adds: populate below capacity, then
+// shrink capacity (as setLimitByFreeRatio does on a fuller partition, or as
+// happens after rescanning a pre-existing cache dir) and run one sweep.
+func TestEvictOnCapacitySweep(t *testing.T) {
+	dir := t.TempDir()
+	conf := testConf()
+	conf.CacheEviction = EvictionLRU
+	conf.FreeSpace = 0.00001 // free-space floor never crossed in this test
+	conf.CacheScanInterval = -1
+	conf.CacheSize = 20 * 5120 // 20 blocks of (1024 + 4096 overhead)
+
+	m := new(cacheManagerMetrics)
+	m.initMetrics()
+	s := newDiskCache(m, filepath.Join(dir, "diskCache"), int64(conf.CacheSize), conf.CacheItems, 1, &conf, nil)
+	shutdownOnCleanup(t, s)
+	for i := 0; i < 20; i++ {
+		s.add(fmt.Sprintf("%d_%d_1024", i, i), 1024, uint32(1000+i))
+	}
+	require.Equal(t, int64(20*5120), s.used, "setup: all 20 blocks cached")
+	evictsBefore := toFloat64(m.cacheEvicts)
+
+	// Shrink the limit and sweep: eviction must fire without any new add.
+	s.capacity = 10 * 5120
+	s.checkFreeSpaceOnce()
+	require.LessOrEqual(t, s.used, s.capacity, "sweep must evict down to the capacity limit")
+	require.Greater(t, toFloat64(m.cacheEvicts), evictsBefore, "sweep must count evictions")
+}
+
+// TestEvictOnFreeSpaceFloor proves the sweep also honors the free-space
+// floor independently of the cache-size limit: with the floor raised above
+// current usage, one sweep frees toward the floor.
+func TestEvictOnFreeSpaceFloorSweep(t *testing.T) {
+	dir := t.TempDir()
+	conf := testConf()
+	conf.CacheEviction = EvictionLRU
+	conf.CacheScanInterval = -1
+	conf.CacheSize = 1 << 30 // capacity not the trigger here
+	conf.CacheItems = 0
+
+	m := new(cacheManagerMetrics)
+	m.initMetrics()
+	s := newDiskCache(m, filepath.Join(dir, "diskCache"), int64(conf.CacheSize), conf.CacheItems, 1, &conf, nil)
+	shutdownOnCleanup(t, s)
+	for i := 0; i < 5; i++ {
+		s.add(fmt.Sprintf("%d_%d_1024", i, i), 1024, uint32(1000+i))
+	}
+	require.Equal(t, int64(5*5120), s.used, "setup: all 5 blocks cached")
+	evictsBefore := toFloat64(m.cacheEvicts)
+
+	// Raise the free-space floor above current usage: the sweep must evict
+	// toward the floor (spaceToFree > used ⇒ goal 0 ⇒ evict everything).
+	s.freeRatio = 0.99
+	s.rawFull = s.isFull(s.curFreeRatio(), false)
+	require.True(t, s.rawFull, "floor should mark the cache rawFull")
+	s.checkFreeSpaceOnce()
+	require.Equal(t, int64(0), s.used, "sweep must evict toward the free-space floor")
+	require.Greater(t, toFloat64(m.cacheEvicts), evictsBefore, "sweep must count evictions")
+}
