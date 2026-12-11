@@ -27,6 +27,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/object"
@@ -408,6 +409,10 @@ type ringStorage struct {
 	selfUUID     string
 	fillOnUpload bool  // --fill-group-cache: push uploaded blocks to owners
 	blockSize    int64 // chunk block size; 0 = only limit==-1 counts as full-block
+	// pushInFlight dedups concurrent owner-pushes of the same fallback block
+	// (a cold multi-GiB read issues thousands of fallback reads; each miss
+	// must hand the block to the owner once, not once per reader).
+	pushInFlight sync.Map
 }
 
 // SetFillOnUpload enables --fill-group-cache push-on-upload semantics on a
@@ -505,13 +510,12 @@ func (s *ringStorage) Get(ctx context.Context, key string, off, limit int64, get
 		// Peer fetch failed (error frame, timeout, or eviction): the client
 		// always stays serviceable — fall through to object storage. The
 		// block belongs to another member, so strict one-copy sharding
-		// keeps the fallback bytes out of the local persistent cache.
+		// keeps the fallback bytes out of the local persistent cache; a
+		// fire-and-forget push hands them to the hash owner so the group's
+		// designated copy still materializes even though the owner missed
+		// the original request (CONTRACT.md §13).
 		logger.Debugf("gcache peer fetch %s failed, falling back: %v", key, err)
-		in, gerr := s.inner.Get(ctx, key, off, limit, getters...)
-		if gerr != nil {
-			return nil, gerr
-		}
-		return noCacheReader{ReadCloser: in}, nil
+		return s.getFromStorageAndPushOwner(ctx, key, off, limit, members, getters...)
 	}
 	pr, ok := r.(*payloadReader)
 	if !ok {
@@ -535,3 +539,54 @@ func (s *ringStorage) Get(ctx context.Context, key string, off, limit int64, get
 		},
 	}, nil
 }
+
+// getFromStorageAndPushOwner serves a full-block Get from the underlying
+// object storage after the ring could not, and hands the bytes to the block's
+// hash owner (fire-and-forget) so exactly one group member persists them.
+// The served reader is NoLocalCache-marked: the reader must not cache a block
+// it does not own.
+func (s *ringStorage) getFromStorageAndPushOwner(ctx context.Context, key string, off, limit int64, members []Member, getters ...object.AttrGetter) (io.ReadCloser, error) {
+	in, gerr := s.inner.Get(ctx, key, off, limit, getters...)
+	if gerr != nil {
+		return nil, gerr
+	}
+	data, rerr := io.ReadAll(io.LimitReader(in, maxBlockPayload+1))
+	if rerr != nil {
+		_ = in.Close()
+		return nil, rerr
+	}
+	if len(data) <= maxBlockPayload {
+		_ = in.Close()
+		s.pushToOwner(key, data, members)
+		return noCacheReader{ReadCloser: io.NopCloser(bytes.NewReader(data))}, nil
+	}
+	// Payload larger than the wire limit: serve buffered prefix + remainder
+	// as today (streaming, no local cache); the owner cannot accept a push
+	// above maxBlockPayload, so no push is attempted.
+	return noCacheReader{ReadCloser: &appendCloser{Reader: io.MultiReader(bytes.NewReader(data), in), closer: in}}, nil
+}
+
+// pushToOwner best-effort delivers a fallback-read block to its ring owner.
+// Deduped per key while a push is in flight; a push failure is logged and
+// counted inside Push and never affects the reader.
+func (s *ringStorage) pushToOwner(key string, data []byte, members []Member) {
+	if len(members) == 0 {
+		return
+	}
+	if _, busy := s.pushInFlight.LoadOrStore(key, struct{}{}); busy {
+		return
+	}
+	go func() {
+		defer s.pushInFlight.Delete(key)
+		s.rc.Push(context.Background(), s.group, key, data, members)
+	}()
+}
+
+// appendCloser chains a buffered prefix with the tail of the original
+// reader (oversized-payload path) while preserving the original's Close.
+type appendCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (a *appendCloser) Close() error { return a.closer.Close() }

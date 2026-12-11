@@ -257,3 +257,31 @@ reused. Production clients default to strict OFF (normal fallback chain).
   mid-payload whenever the owner's fill or a slow consumer exceeded
   `--remote-timeout` — the client saw a truncated stream ("unexpected EOF")
   and the read surfaced as EIO to the application.
+
+## 13. Owner-directed fallback persistence (fresh/gcache-distributed-2026-12)
+
+* **Problem**: with §12 alone, a full-block Get whose peer fetch fails falls
+  back to object storage and persists nothing anywhere: the reader is marked
+  NoLocalCache, and the owner only fills when a later request reaches it.
+  Under a long cold read this left the group with ZERO persistent copies of
+  a block that every member kept re-fetching (measured on the 4-node DGX
+  ring: ~93% of miss bytes came from the object store, ~7 GiB from peers).
+* **Fix**: the non-owner's fallback Get buffers the block (bounded by
+  `maxBlockPayload` = 64 MiB, in practice ≤ blockSize) and fires a
+  `RingClient.Push` to the block's rendezvous owner (fire-and-forget,
+  deduped per key via `ringStorage.pushInFlight`). The owner's `StorePushed`
+  persists the designated copy; the reader still does not cache. When the
+  payload exceeds the wire limit, no push is attempted and the read streams
+  exactly as before (buffered prefix + remainder, still NoLocalCache).
+* **Degraded-read decision (owner unreachable)**: the fork FALLS BACK TO
+  OBJECT STORAGE rather than failing the mount or returning EIO. Justified
+  by CONTRACT.md §7 (enterprise parity: the client always stays
+  serviceable) and the workload shape (a training/inference job with one
+  dead member must keep running). Every fallback read still attempts the
+  owner push, so when the owner rejoins (registry heartbeat), the next
+  fallback read converges the group back to one persistent copy; while the
+  owner is absent, reads remain correct but re-fetch from object storage.
+  Empty member view (`len(members)==0`) or self-owned blocks keep the
+  pre-existing behavior: read from object storage and cache locally
+  (there is no owner to hold the single copy, so a reader-local copy is the
+  only available persistence).

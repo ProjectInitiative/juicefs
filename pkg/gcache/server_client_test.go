@@ -48,6 +48,10 @@ type fakeSource struct {
 	// locally": LoadCachedRange reports ErrNotExist until a fill lands.
 	rangeMiss map[string]bool
 	fillHook  func(key string) error
+	// uncached models "block exists in object storage but is not cached
+	// locally" for full-block serves: LoadCached reports ErrNotExist until a
+	// fill lands (fills un-hide the block, modeling the persisted copy).
+	uncached map[string]bool
 }
 
 func newFakeSource(algo string) *fakeSource {
@@ -60,6 +64,7 @@ func newFakeSource(algo string) *fakeSource {
 		dropCnt:  make(map[string]int),
 		rangeCnt:  make(map[string]int),
 		rangeMiss: make(map[string]bool),
+		uncached:  make(map[string]bool),
 	}
 }
 
@@ -67,6 +72,9 @@ func (f *fakeSource) LoadCached(key string) (io.ReadCloser, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.loadCnt[key]++
+	if f.uncached[key] {
+		return nil, fmtErrNotExist // in storage, not yet cached: owner miss
+	}
 	if b, ok := f.blocks[key]; ok {
 		return io.NopCloser(bytes.NewReader(b)), nil
 	}
@@ -99,7 +107,8 @@ func (f *fakeSource) FillFromStorage(_ context.Context, key string) (io.ReadClos
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.fillCnt[key]++
-	delete(f.rangeMiss, key) // the fill persists the owner's copy
+	delete(f.rangeMiss, key)  // the fill persists the owner's copy
+	delete(f.uncached, key) // ... for full-block serves too
 	if f.fillHook != nil {
 		if err := f.fillHook(key); err != nil {
 			return nil, err
