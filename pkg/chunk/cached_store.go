@@ -139,6 +139,21 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 	s.store.cacheMiss.Add(1)
 	s.store.cacheMissBytes.Add(float64(len(p)))
 
+	// gcache fork: peer ranged reads for small random reads (--peer-range-
+	// read). Serves the window from the ring owner's cached block without
+	// transferring the whole block over the network. Any failure falls
+	// through silently to the pre-existing paths below (storage range read /
+	// full-block singleflight load), so this is strictly a fast path.
+	if limit := s.store.peerRangeLimit(); limit > 0 && len(p) <= limit {
+		if fn := s.store.peerRange.Load(); fn != nil {
+			if n, perr := (*fn)(ctx, key, int64(boff), p); perr == nil && n == len(p) {
+				s.store.peerRangeHits.Add(1)
+				s.store.peerRangeBytes.Add(float64(n))
+				return n, nil
+			}
+		}
+	}
+
 	if s.store.seekable &&
 		(!s.store.conf.CacheEnabled() || (boff > 0 && len(p) <= blockSize/4)) {
 		n, err = s.store.loadRange(ctx, key, page, boff)
@@ -688,6 +703,13 @@ type cachedStore struct {
 	objectDataBytes     *prometheus.CounterVec
 	stageBlockDelay     prometheus.Counter
 	stageBlockErrors    prometheus.Counter
+
+	// gcache fork: peer ranged reads (--peer-range-read). peerRange holds the
+	// optional loader wired post-construction via SetPeerRangeLoaderOnStore;
+	// nil = disabled. Counters are fork additions, registered in regMetrics.
+	peerRange       atomic.Pointer[PeerRangeLoader]
+	peerRangeHits   prometheus.Counter
+	peerRangeBytes  prometheus.Counter
 }
 
 func logRequest(typeStr, key, param, reqID string, err error, used time.Duration) {
@@ -785,13 +807,20 @@ func (store *cachedStore) load(ctx context.Context, key string, page *Page, cach
 	} else {
 		p = page
 	}
-	tmp := getResult{sc: object.DefaultStorageClass}
+	var (
+		tmp          = getResult{sc: object.DefaultStorageClass}
+		nonCacheable bool // gcache peer payload / non-owner fallback: no local persist
+	)
 	p.Acquire()
 	err = utils.WithTimeout(ctx, func(cCtx context.Context) error {
 		defer p.Release()
 		// it will be retried in the upper layer.
 		in, getErr := store.storage.Get(cCtx, key, 0, -1, object.WithRequestID(&tmp.reqID), object.WithStorageClass(&tmp.sc))
 		if getErr == nil {
+			// Strict one-copy sharded cache-group ownership: blocks served
+			// by a peer (or read from object storage by a non-owner) carry
+			// the NoLocalCache marker and must not be persisted locally.
+			_, nonCacheable = in.(interface{ NoLocalCache() })
 			tmp.n, getErr = io.ReadFull(in, p.Data)
 			_ = in.Close()
 		}
@@ -824,7 +853,7 @@ func (store *cachedStore) load(ctx context.Context, key string, page *Page, cach
 	if err != nil || res.n < len(page.Data) {
 		return fmt.Errorf("read %s fully: %v (%d < %d) after %s", key, err, res.n, len(page.Data), used)
 	}
-	if cache {
+	if cache && !nonCacheable {
 		store.bcache.cache(key, page, forceCache, !store.conf.OSCache)
 	}
 	return nil
@@ -871,6 +900,9 @@ func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.
 		}
 	}
 	store.bcache = newCacheManager(&config, reg, func(key, fpath string, force bool) bool {
+		if !store.conf.Writeback {
+			return false
+		}
 		if fi, err := os.Stat(fpath); err == nil {
 			return store.addDelayedStaging(key, fpath, fi.ModTime(), force)
 		} else {
@@ -981,6 +1013,15 @@ func (store *cachedStore) initMetrics() {
 		Name: "staging_block_errors",
 		Help: "Total errors when staging blocks",
 	})
+	// gcache fork: peer ranged-read fast path counters.
+	store.peerRangeHits = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "blockcache_peer_range_hits",
+		Help: "reads served by a cache-group peer ranged read (sub-block, --peer-range-read)",
+	})
+	store.peerRangeBytes = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "blockcache_peer_range_bytes",
+		Help: "bytes served by cache-group peer ranged reads",
+	})
 }
 
 func (store *cachedStore) regMetrics(reg prometheus.Registerer) {
@@ -997,6 +1038,9 @@ func (store *cachedStore) regMetrics(reg prometheus.Registerer) {
 	reg.MustRegister(store.objectDataBytes)
 	reg.MustRegister(store.stageBlockDelay)
 	reg.MustRegister(store.stageBlockErrors)
+	// gcache fork: peer ranged reads
+	reg.MustRegister(store.peerRangeHits)
+	reg.MustRegister(store.peerRangeBytes)
 	reg.MustRegister(prometheus.NewGaugeFunc(
 		prometheus.GaugeOpts{
 			Name: "blockcache_blocks",
@@ -1223,6 +1267,14 @@ func (store *cachedStore) FillCache(id uint64, size uint32, parts []Range) error
 		if size == 0 || size > store.conf.BlockSize {
 			logger.Warnf("Invalid size: %s %d", k, size)
 			continue
+		}
+		if shared, e := store.group.TryPiggyback(k); shared != nil {
+			if e == nil {
+				store.bcache.cache(k, shared, true, !store.conf.OSCache)
+				shared.Release()
+				continue
+			}
+			shared.Release()
 		}
 		p := NewOffPage(size)
 		if e := store.load(context.TODO(), k, p, true, true); e != nil {

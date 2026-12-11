@@ -23,7 +23,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,17 +38,21 @@ type kickFunc func()
 // (CONTRACT.md §7): one retry per request, maxFailures consecutive failures
 // evict a peer from this consumer's view until a success un-evicts it.
 type RingClient struct {
-	timeout     time.Duration
-	maxFailures int
-	selfUUID    string
-	kick        kickFunc // optional: requests membership refresh
-	tcp         Transport
-	rdma        Transport // nil => TCP-only
-	epState     map[string]endpointState
+	timeout      time.Duration
+	maxFailures  int
+	selfUUID     string
+	kick         kickFunc // optional: requests membership refresh
+	tcp          Transport
+	rdma         Transport // nil => TCP-only
+	strictRDMA   bool      // verification mode: no TCP fallback when RDMA configured
+	epState      map[string]endpointState
+	pool         *connPool
+	lastEndpoint atomic.Value // string: endpoint of the last successful dial
 
 	mu      sync.Mutex
 	failCnt map[string]int // peer addr -> consecutive failures
 	evicted map[string]time.Time
+	rangeNo map[string]time.Time // peer addr -> range-unsupported until
 }
 
 // NewRingClient creates a client with per-request timeout and eviction
@@ -67,8 +73,10 @@ func NewRingClient(timeout time.Duration, maxFailures int, selfUUID string) *Rin
 		tcp:         &TCPTransport{Timeout: timeout},
 		rdma:        nil,
 		epState:     make(map[string]endpointState),
+		pool:        newConnPool(0, 0),
 		failCnt:     make(map[string]int),
 		evicted:     make(map[string]time.Time),
+		rangeNo:     make(map[string]time.Time),
 	}
 }
 
@@ -118,6 +126,35 @@ func (e *errFrame) Error() string { return e.msg }
 // errNoOwners: every candidate peer was evicted.
 var errNoOwners = errors.New("no available peer for key")
 
+// Ranged-read outcomes (fork extension). Callers fall back to the standard
+// paths on any of these; errRangeUnsupported additionally memoizes the peer
+// so later ranged reads skip it (re-probed after rangeReprobeInterval).
+var (
+	errSelfOwned        = errors.New("block owned by self")
+	errRangeUnsupported = errors.New("peer does not support ranged reads")
+)
+
+// rangeReprobeInterval: how long a peer is assumed range-incapable after a
+// rejection (covers rolling upgrades: upgraded peers are picked up again).
+const rangeReprobeInterval = 5 * time.Minute
+
+// rangeUnsupported reports whether peer rejected ranged reads recently.
+func (c *RingClient) rangeUnsupported(peer string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	until, ok := c.rangeNo[peer]
+	return ok && time.Now().Before(until)
+}
+
+func (c *RingClient) markRangeUnsupported(peer string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rangeNo == nil {
+		c.rangeNo = make(map[string]time.Time)
+	}
+	c.rangeNo[peer] = time.Now().Add(rangeReprobeInterval)
+}
+
 // SetKick wires the membership-refresh hook (called when the member view
 // is empty or yields no owner for a key).
 func (c *RingClient) SetKick(k func()) {
@@ -133,6 +170,37 @@ func (c *RingClient) SetRDMA(t Transport) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.rdma = t
+}
+
+// SetPoolMaxIdle raises the per-peer idle-connection cap (default 16).
+// High-concurrency readers (e.g. 70-way inference batches) must raise it to
+// their worker count, or every excess read dials a fresh connection and
+// discards it — thousands of dials per second exhaust ephemeral ports
+// (EADDRNOTAVAIL, observed on the DGX rail).
+func (c *RingClient) SetPoolMaxIdle(n int) {
+	if n <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pool = newConnPool(n, 0)
+}
+
+// SetStrictRDMA disables TCP fallback while RDMA is configured: dials that
+// cannot use RDMA fail instead of silently degrading. This is a verification
+// mode for benchmarks and transport checks — production keeps fallback so
+// reads stay serviceable (review finding A: a labeled "rsocket" result must
+// not be able to hide TCP traffic).
+func (c *RingClient) SetStrictRDMA(v bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.strictRDMA = v
+	if v {
+		// The pool is keyed by peer address, not transport: previously pooled
+		// TCP connections must not be reused under strict mode (review round
+		// 3). Drop the whole idle inventory; fresh dials honor the new policy.
+		c.pool.flush()
+	}
 }
 
 // candidate returns the best non-evicted, non-self member for key, or nil.
@@ -184,8 +252,11 @@ func (c *RingClient) Fetch(ctx context.Context, group, key string, members []Mem
 	return nil, err2
 }
 
-// fetchOnce performs one request against the best candidate peer.
-func (c *RingClient) fetchOnce(ctx context.Context, key string, members []Member) (io.ReadCloser, error) {
+// fetchOnce performs one request against the best candidate peer. The
+// connection comes from the per-peer pool (fresh dial on miss); it is
+// returned to the pool only after the response is fully consumed (or drained)
+// in payloadReader.Close — any error discards it.
+func (c *RingClient) fetchOnce(ctx context.Context, key string, members []Member) (*payloadReader, error) {
 	m := c.candidate(key, members, c.selfUUID)
 	if m == nil {
 		return nil, errNoOwners
@@ -193,22 +264,19 @@ func (c *RingClient) fetchOnce(ctx context.Context, key string, members []Member
 	peer := m.Addr
 	start := time.Now()
 	var fetched int64
-	var reader io.ReadCloser
+	var reader *payloadReader
 	var err error
 	func() {
-		var conn net.Conn
-		var tr Transport
-		conn, tr, err = c.dialFailover(ctx, *m)
-		if err == nil {
-			_ = conn.SetDeadline(time.Now().Add(c.timeout))
-			_ = tr // transport used (logging/metrics follow-up)
-		}
-		if err != nil {
-			err = fmt.Errorf("dial peer %s: %w", peer, err)
+		pc, _, derr := c.pool.acquire(peer, func() (net.Conn, Transport, error) {
+			return c.dialFailover(ctx, *m)
+		})
+		if derr != nil {
+			err = fmt.Errorf("dial peer %s: %w", peer, derr)
 			return
 		}
+		conn := pc.Conn
 		if err = c.sendReq(ctx, conn, key); err != nil {
-			_ = conn.Close()
+			c.pool.discard(conn)
 			err = fmt.Errorf("send to peer %s: %w", peer, err)
 			return
 		}
@@ -218,23 +286,43 @@ func (c *RingClient) fetchOnce(ctx context.Context, key string, members []Member
 		var isErr bool
 		algo, xid, plen, isErr, err = c.readRespHeader(ctx, conn)
 		if err != nil {
-			_ = conn.Close()
+			c.pool.discard(conn)
 			err = fmt.Errorf("read from peer %s: %w", peer, err)
 			return
 		}
 		if isErr {
-			_ = conn.Close()
-			c.MarkSuccess(peer) // peer answered; fetch-level failure, not peer failure
-			return              // err already holds the *errFrame
+			c.pool.discard(conn) // error frame: frame sync is fine, but keep the simple path
+			c.MarkSuccess(peer)  // peer answered; fetch-level failure, not peer failure
+			return               // err already holds the *errFrame
+		}
+		// Length validation for plain-mode keys (they embed the exact byte
+		// size): a WireRaw full-block payload shorter than the declared size
+		// is a truncated serve (2026-11-08 incident), and consuming it later
+		// surfaces as EIO to the application. Compressed volumes always emit
+		// WireCompressed here, so WireRaw + wrong length is unambiguously a
+		// short serve. Reject BEFORE handing the reader upstream so the
+		// decorator falls back to object storage and never caches the junk.
+		if algo == WireRaw {
+			if want := keyOrigSize(key); want > 0 && int64(plen) != want {
+				c.pool.discard(conn)
+				c.MarkSuccess(peer) // peer answered; data issue, not peer health
+				logger.Warnf("gcache peer serve truncated: %s plen=%d want=%d from %s", key, plen, want, peer)
+				err = fmt.Errorf("peer serve truncated for %s: plen %d want %d", key, plen, want)
+				return
+			}
 		}
 		c.MarkSuccess(peer) // header OK; payload streams below
 		fetched = int64(plen)
 		reader = &payloadReader{
 			conn:      conn,
 			remaining: int64(plen),
+			plen:      int64(plen),
 			algo:      algo,
 			xid:       xid,
 			timeout:   c.timeout,
+			pool:      c.pool,
+			peer:      peer,
+			tr:        pc.tr,
 		}
 	}()
 	observeFetch(peer, fetched, err, time.Since(start).Seconds())
@@ -364,13 +452,19 @@ func readFull(conn net.Conn, b []byte) error {
 
 // payloadReader streams the payload of one MsgBlockResp, read-capped at
 // plen bytes, with a fresh per-Read deadline (payload transfer is not
-// bounded by the header deadline).
+// bounded by the header deadline). On Close the underlying connection is
+// returned to the per-peer pool when the payload was fully consumed (or the
+// small remainder drained); otherwise the conn is closed.
 type payloadReader struct {
 	conn      net.Conn
 	remaining int64
+	plen      int64 // expected total payload length (premature-EOF detection)
 	algo      uint8
 	xid       uint32
 	timeout   time.Duration
+	pool      *connPool // nil => close conn on Close (legacy/test path)
+	peer      string
+	tr        Transport
 }
 
 func (p *payloadReader) Read(b []byte) (int, error) {
@@ -388,11 +482,199 @@ func (p *payloadReader) Read(b []byte) (int, error) {
 
 func (p *payloadReader) Close() error {
 	// Best-effort drain of a small remainder so the peer sees a clean
-	// connection close; hard-close otherwise.
+	// request/response boundary; hard-close otherwise. A fully consumed (or
+	// drained) conn is byte-clean for the next request and goes back to the
+	// per-peer pool.
 	const maxDrain = 1 << 20
 	if p.remaining > 0 && p.remaining <= maxDrain {
 		_ = p.conn.SetReadDeadline(time.Now().Add(time.Second))
 		_, _ = io.CopyN(io.Discard, p, p.remaining)
 	}
+	if p.remaining <= 0 && p.pool != nil {
+		p.pool.release(p.peer, p.conn, p.tr)
+		return nil
+	}
 	return p.conn.Close()
+}
+
+// NoLocalCache marks peer-fetched payloads: strict one-copy sharded
+// ownership keeps them out of the local persistent block cache (the ring
+// owner holds the copy). detected via a structural interface in pkg/chunk.
+func (p *payloadReader) NoLocalCache() {}
+
+// peerReader serves one peer-fetched block payload with mid-stream recovery:
+// if the peer stream breaks before plen bytes arrive (peer timeout,
+// eviction, socket reset), the block is re-read once from object storage and
+// the already-consumed prefix is skipped, so a transient peer failure never
+// surfaces as EIO to the read path.
+type peerReader struct {
+	cur      io.ReadCloser
+	total    int64
+	consumed int64
+	refill   func(consumed int64) (io.ReadCloser, error)
+	refilled bool
+}
+
+func (r *peerReader) NoLocalCache() {}
+
+func (r *peerReader) Read(b []byte) (int, error) {
+	for {
+		if r.consumed >= r.total {
+			return 0, io.EOF
+		}
+		n, err := r.cur.Read(b)
+		r.consumed += int64(n)
+		if n > 0 {
+			return n, err
+		}
+		if err == nil {
+			return 0, nil
+		}
+		if !errors.Is(err, io.EOF) {
+			return n, err
+		}
+		// Stream ended before plen bytes: heal once via refill, otherwise
+		// surface the truncation explicitly instead of a silent short read.
+		if !r.refilled && r.refill != nil {
+			r.refilled = true
+			nr, rerr := r.refill(r.consumed)
+			if rerr == nil {
+				_ = r.cur.Close()
+				r.cur = nr
+				continue
+			}
+			return 0, rerr
+		}
+		return 0, io.ErrUnexpectedEOF
+	}
+}
+
+func (r *peerReader) Close() error { return r.cur.Close() }
+
+// noCacheReader marks a non-owner fallback read (straight from object
+// storage): the block belongs to another ring member, so it must not enter
+// the local persistent cache.
+type noCacheReader struct{ io.ReadCloser }
+
+func (noCacheReader) NoLocalCache() {}
+
+// RangeRead fetches exactly [off, off+len(buf)) of a block's raw (decompressed)
+// bytes from the ring owner via MsgRangeReq. It is the fast path for 4 KiB-
+// class random reads: the owner serves positionally from its cache without
+// transferring the whole block. Returned errors are final for this read — the
+// caller falls back to the standard paths:
+//   - errSelfOwned / errNoOwners: placement says serve locally / no peer
+//   - errRangeUnsupported: the peer predates MsgRangeReq (memoized per peer
+//     for rangeReprobeInterval, so rolling upgrades re-enable it)
+//   - anything else: transport/protocol failure (peer health is updated)
+func (c *RingClient) RangeRead(ctx context.Context, group, key string, off int64, buf []byte, members []Member) (int, error) {
+	if len(members) == 0 {
+		if c.kick != nil {
+			c.kick()
+		}
+		return 0, ErrNoMembers
+	}
+	// Self-ownership FIRST: candidate() skips self, so checking ownership
+	// only after it returns would route a locally-owned key to a non-owner
+	// peer — that peer would then fill and persist a copy belonging here
+	// (strict one-copy sharding violation, DEC-0050).
+	if owners := Owners(key, members, 1); len(owners) > 0 && owners[0].UUID == c.selfUUID {
+		return 0, errSelfOwned
+	}
+	m := c.candidate(key, members, c.selfUUID)
+	if m == nil {
+		// no non-evicted non-self member: the true owner is either evicted
+		// or unreachable — the caller falls back to the standard paths
+		// (identical placement to the full-block Fetch path).
+		return 0, errNoOwners
+	}
+	peer := m.Addr
+	if c.rangeUnsupported(peer) {
+		return 0, errRangeUnsupported
+	}
+	start := time.Now()
+	n, err := c.rangeOnce(ctx, m, key, off, buf)
+	observeRange(peer, n, err, time.Since(start).Seconds())
+	if err != nil {
+		if ctx.Err() == nil {
+			c.MarkFailure(peer)
+		}
+		return 0, err
+	}
+	c.MarkSuccess(peer)
+	return n, nil
+}
+
+// rangeOnce performs one ranged request against peer member m.
+func (c *RingClient) rangeOnce(ctx context.Context, m *Member, key string, off int64, buf []byte) (int, error) {
+	peer := m.Addr
+	pc, _, err := c.pool.acquire(peer, func() (net.Conn, Transport, error) {
+		return c.dialFailover(ctx, *m)
+	})
+	if err != nil {
+		return 0, fmt.Errorf("dial peer %s: %w", peer, err)
+	}
+	conn := pc.Conn
+	if err = c.sendRangeReq(ctx, conn, key, off, len(buf)); err != nil {
+		c.pool.discard(conn)
+		return 0, fmt.Errorf("send to peer %s: %w", peer, err)
+	}
+	algo, _, plen, isErr, err := c.readRespHeader(ctx, conn)
+	if err != nil {
+		c.pool.discard(conn)
+		if isErr {
+			if e, ok := err.(*errFrame); ok && strings.Contains(e.msg, "bad request type") {
+				// legacy peer: it rejects the unknown type and closes the conn
+				c.markRangeUnsupported(peer)
+				return 0, errRangeUnsupported
+			}
+		}
+		return 0, fmt.Errorf("read from peer %s: %w", peer, err)
+	}
+	if algo != WireRaw {
+		c.pool.discard(conn)
+		return 0, fmt.Errorf("unexpected range payload algo %d from %s", algo, peer)
+	}
+	if plen != uint64(len(buf)) {
+		// protocol violation (short block or corrupt peer): do not guess
+		c.pool.discard(conn)
+		return 0, fmt.Errorf("range payload length mismatch: got %d want %d", plen, len(buf))
+	}
+	pr := &payloadReader{
+		conn:      conn,
+		remaining: int64(plen),
+		plen:      int64(plen),
+		algo:      algo,
+		timeout:   c.timeout,
+		pool:      c.pool,
+		peer:      peer,
+		tr:        pc.tr,
+	}
+	if _, err = io.ReadFull(pr, buf); err != nil {
+		pr.Close() // drains/releases when clean, closes otherwise
+		return 0, fmt.Errorf("read range payload from %s: %w", peer, err)
+	}
+	pr.Close() // fully consumed: release to pool
+	return len(buf), nil
+}
+
+// sendRangeReq writes one MsgRangeReq frame: header + key + off/len pair.
+func (c *RingClient) sendRangeReq(ctx context.Context, conn net.Conn, key string, off int64, n int) error {
+	_ = conn.SetDeadline(time.Now().Add(c.timeout))
+	hdr := make([]byte, headerLen)
+	hdr[0], hdr[1], hdr[2] = magic0, magic1, protoVer
+	hdr[3] = MsgRangeReq
+	binary.LittleEndian.PutUint32(hdr[5:9], 0) // xid (single-flight per conn)
+	binary.LittleEndian.PutUint16(hdr[9:11], uint16(len(key)))
+	binary.LittleEndian.PutUint64(hdr[12:20], 16) // trailing off/len pair
+	if err := ctxSend(ctx, conn, hdr); err != nil {
+		return err
+	}
+	if err := ctxSend(ctx, conn, []byte(key)); err != nil {
+		return err
+	}
+	var pair [16]byte
+	binary.LittleEndian.PutUint64(pair[0:8], uint64(off))
+	binary.LittleEndian.PutUint64(pair[8:16], uint64(n))
+	return ctxSend(ctx, conn, pair[:])
 }

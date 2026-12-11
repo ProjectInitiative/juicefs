@@ -95,6 +95,39 @@ the rest. NOTE: `ReadCloser` here is `chunk.ReadCloser` (pkg/chunk/cache_manager
 ```
 
 Client may pipeline requests per connection; responses carry matching xid.
+(Implementation note: current clients use one in-flight request per pooled
+connection — xid stays 0; pipelining remains a valid future extension.)
+
+### 6a. Ranged reads (fork extension, backward compatible)
+
+```
+type 0x06 RANGE_REQ: header plen=16; body = key (klen) || off u64 || len u64
+response: standard BLOCK_RESP, algo=WireRaw, plen = bytes served
+  payload = raw block bytes (decompressed, post-decrypt) at [off, off+len)
+```
+
+* The response is NOT volume-format for compressed volumes — it is the exact
+  window the owner's local-cache `ReadAt` would return. Only new clients send
+  0x06 and only they interpret the payload (the chunk-layer hook consumes it
+  directly as file bytes; it never reaches `load()`).
+* Old servers reject the unknown type (`sendError`+close). Clients memoize
+  the rejection per peer for 5 minutes (`rangeNo` map) and fall back. Any
+  plen != requested is a protocol error → fallback. No version bump needed;
+  all pre-existing frames are byte-identical.
+* Server-side validation: `off >= 0`, `0 < len <= maxRangePayload (4 MiB)`;
+  the range is clamped to the key-embedded block size when parseable
+  (`<id>_<indx>_<size>`, plain mode; hash-prefix keys carry no size and rely
+  on the panic-guarded positional read in the bridge).
+* Optional source extension (structural, ServeConn type-asserts):
+  `RangeSource.LoadCachedRange(key string, off, limit int64) (io.ReadCloser, error)`
+  — implemented by `GcacheBridge` via `cachedStore.loadCachedRange`
+  (positional read from the local cache; NO whole-block read, NO decompress,
+  NO re-compress). Owner miss ⇒ `FillFromStorage` (the designated-copy fill)
+  then serve. Metrics: `remotecache_range_gets/_bytes/_errors`.
+* Client eligibility: `--peer-range-read` + read ≤ blockSize/4; wired via
+  `chunk.SetPeerRangeLoaderOnStore` (atomic loader on cachedStore); any
+  failure falls through to the pre-existing seekable-range / full-block paths.
+  Counters: `blockcache_peer_range_hits/_bytes`.
 
 ## 7. Failure semantics (enterprise parity)
 
@@ -115,7 +148,9 @@ Client may pipeline requests per connection; responses carry matching xid.
 
 `--cache-group` (strings slice), `--group-weight`, `--group-listen`,
 `--group-advertise`, `--group-heartbeat`, `--remote-timeout`, `--no-sharing`,
-`--fill-group-cache`. Names mirror the enterprise command reference.
+`--fill-group-cache`, `--peer-range-read`, `--read-socket` (readsvc),
+`--rdma-network`. Names mirror the enterprise command reference where they
+overlap.
 
 ## 10. Committed Go signatures (both workers code against these EXACTLY)
 
@@ -179,11 +214,19 @@ key format sample hash round-trip (§1), compressor string selection (§3),
 ServerSource satisfiable by a test adapter (§4). Run before/after upstream
 sync: `go test ./pkg/gcache/ -run TestContract`.
 
+**Strict verification mode (opt-in):** `SetStrictRDMA(true)` forbids the TCP
+fallback entirely — a member without `RdmaAddr` is an error, the RDMA retry
+backoff is bypassed (every fetch attempts the endpoint), and enabling it
+flushes the connection pool so previously pooled TCP connections are not
+reused. Production clients default to strict OFF (normal fallback chain).
+
 ## 11. RDMA transport (enterprise 5.3 parity)
 
 * Client: `Transport` interface (transport.go): `Dial(ctx, addr) (net.Conn, error)`
   + `Name() string`. TCP default; rsockets backend is build-tag gated
-  (rdma.go; `ErrRdmaUnsupported` without it).
+  (`-tags rdma`, rdma_rsocket.go: real librdmacm rsockets datapath with
+  deadline support; without the tag `ErrRdmaUnsupported`). Tagged binaries
+  require librdmacm.so.1 at load time; verify devices with `rping` first.
 * Failover state machine (`dialFailover`): prefer `Member.RdmaAddr` unless in
   backoff; RDMA failure → TCP + 5m backoff (`rdmaRetryInterval` =
   IORPC_RDMA_RETRY_DURATION parity); success clears backoff (failback);
@@ -194,3 +237,51 @@ sync: `go test ./pkg/gcache/ -run TestContract`.
 * Flag: `--rdma-network eth1:eth2` (NIC list; parseRdmaNics in cmd/).
 * Wire protocol, frame loop, and ServeConn are transport-agnostic — a verbs
   (RC QP) transport later only implements Transport + a listener.
+
+## 12. Strict one-copy sharded persistence + mid-stream recovery
+
+* **Strict one-copy ownership**: only the block's rendezvous owner persists a
+  copy in its local cache. Peer-fetched payloads (`payloadReader`,
+  `peerReader`) and non-owner object-storage fallbacks (`noCacheReader`)
+  carry a `NoLocalCache()` marker; `cachedStore.load` (pkg/chunk) skips
+  `bcache.cache` for marked readers. The owner's own fill path
+  (`fillFromStorage`, forceCache) is unaffected — it IS the persistent copy.
+* **Mid-stream recovery**: `peerReader` tracks the expected payload length;
+  if the peer stream breaks before plen bytes (peer timeout, eviction, TCP
+  reset), the block is re-read once from object storage with the consumed
+  prefix skipped. A second breakage surfaces `io.ErrUnexpectedEOF` (never a
+  silent short read); `io.ReadFull` in `load` already rejects short reads.
+* **Per-chunk deadlines (server)**: `writeResp`/push-reads refresh the socket
+  deadline every `writeChunk` (512 KiB) instead of one absolute deadline
+  spanning fill+compress+payload. The old absolute deadline aborted
+  mid-payload whenever the owner's fill or a slow consumer exceeded
+  `--remote-timeout` — the client saw a truncated stream ("unexpected EOF")
+  and the read surfaced as EIO to the application.
+
+## 13. Owner-directed fallback persistence (fresh/gcache-distributed-2026-12)
+
+* **Problem**: with §12 alone, a full-block Get whose peer fetch fails falls
+  back to object storage and persists nothing anywhere: the reader is marked
+  NoLocalCache, and the owner only fills when a later request reaches it.
+  Under a long cold read this left the group with ZERO persistent copies of
+  a block that every member kept re-fetching (measured on the 4-node DGX
+  ring: ~93% of miss bytes came from the object store, ~7 GiB from peers).
+* **Fix**: the non-owner's fallback Get buffers the block (bounded by
+  `maxBlockPayload` = 64 MiB, in practice ≤ blockSize) and fires a
+  `RingClient.Push` to the block's rendezvous owner (fire-and-forget,
+  deduped per key via `ringStorage.pushInFlight`). The owner's `StorePushed`
+  persists the designated copy; the reader still does not cache. When the
+  payload exceeds the wire limit, no push is attempted and the read streams
+  exactly as before (buffered prefix + remainder, still NoLocalCache).
+* **Degraded-read decision (owner unreachable)**: the fork FALLS BACK TO
+  OBJECT STORAGE rather than failing the mount or returning EIO. Justified
+  by CONTRACT.md §7 (enterprise parity: the client always stays
+  serviceable) and the workload shape (a training/inference job with one
+  dead member must keep running). Every fallback read still attempts the
+  owner push, so when the owner rejoins (registry heartbeat), the next
+  fallback read converges the group back to one persistent copy; while the
+  owner is absent, reads remain correct but re-fetch from object storage.
+  Empty member view (`len(members)==0`) or self-owned blocks keep the
+  pre-existing behavior: read from object storage and cache locally
+  (there is no owner to hold the single copy, so a reader-local copy is the
+  only available persistence).

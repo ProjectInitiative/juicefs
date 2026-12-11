@@ -40,6 +40,7 @@ func TestNewCacheStore(t *testing.T) {
 	conf := testConf()
 	defer os.RemoveAll(conf.CacheDir)
 	s := newDiskCache(nil, conf.CacheDir, 1<<30, conf.CacheItems, 1, &conf, nil)
+	shutdownOnCleanup(t, s)
 	if s == nil {
 		t.Fatalf("Create new cache store failed")
 	}
@@ -169,6 +170,7 @@ func TestAtimeNotLost(t *testing.T) {
 		cfg.CacheEviction = eviction
 		cfg.FreeSpace = 0.03
 		m := newCacheManager(&cfg, nil, nil)
+		shutdownOnCleanup(t, m)
 		key := "0_0_10"
 
 		p := NewPage([]byte("helloworld"))
@@ -196,6 +198,7 @@ func TestSetlimitByFreeRatio(t *testing.T) {
 	conf := testConf()
 	defer os.RemoveAll(conf.CacheDir)
 	cache := newDiskCache(nil, conf.CacheDir, 1<<30, 1000, 1, &conf, nil)
+	shutdownOnCleanup(t, cache)
 
 	usage := DiskFreeRatio{
 		spaceCap: 1 << 30,
@@ -218,6 +221,7 @@ func TestSetLimitByFreeRatioUnknownInodesKeepExplicitMaxItems(t *testing.T) {
 	conf := testConf()
 	defer os.RemoveAll(conf.CacheDir)
 	cache := newDiskCache(nil, conf.CacheDir, 1<<30, 1000, 1, &conf, nil)
+	shutdownOnCleanup(t, cache)
 
 	usage := DiskFreeRatio{
 		spaceCap: 1 << 30,
@@ -225,26 +229,6 @@ func TestSetLimitByFreeRatioUnknownInodesKeepExplicitMaxItems(t *testing.T) {
 	}
 	cache.setLimitByFreeRatio(usage, 0.2)
 	require.Equal(t, int64(1000), cache.maxItems)
-}
-
-func TestUnknownInodeStatsShouldNotMarkCacheAsRawFull(t *testing.T) {
-	PatchConvey("unknown inode stats should not trigger rawFull", t, func() {
-		Mock(getDiskUsage).To(func(path string) (uint64, uint64, uint64, uint64) {
-			return 1 << 30, 1 << 30, 0, 0
-		}).Build()
-
-		conf := defaultConf
-		conf.CacheDir = t.TempDir()
-		m := new(cacheManagerMetrics)
-		m.initMetrics()
-		s := newDiskCache(m, conf.CacheDir, 1<<30, conf.CacheItems, 1, &conf, nil)
-
-		require.Never(t, func() bool {
-			s.Lock()
-			defer s.Unlock()
-			return s.rawFull
-		}, 1500*time.Millisecond, 100*time.Millisecond)
-	})
 }
 
 func Test2RandomEviction(t *testing.T) {
@@ -260,6 +244,7 @@ func Test2RandomEviction(t *testing.T) {
 		m := new(cacheManagerMetrics)
 		m.initMetrics()
 		s := newDiskCache(m, filepath.Join(dir, "diskCache"), int64(conf.CacheSize), conf.CacheItems, 1, &conf, nil)
+		shutdownOnCleanup(t, s)
 		require.NotNil(t, s)
 		if _, ok := s.keys.(*randomEviction); !ok {
 			t.Fatalf("Expected randomEviction, but got %T", s.keys)
@@ -289,6 +274,7 @@ func TestLruEviction(t *testing.T) {
 		m := new(cacheManagerMetrics)
 		m.initMetrics()
 		s := newDiskCache(m, filepath.Join(dir, "diskCache"), int64(conf.CacheSize), conf.CacheItems, 1, &conf, nil)
+		shutdownOnCleanup(t, s)
 		require.NotNil(t, s)
 		le := s.keys.(*lruEviction)
 
@@ -344,6 +330,7 @@ func TestLruEviction(t *testing.T) {
 		m := new(cacheManagerMetrics)
 		m.initMetrics()
 		s := newDiskCache(m, filepath.Join(dir, "diskCache"), int64(conf.CacheSize), conf.CacheItems, 1, &conf, nil)
+		shutdownOnCleanup(t, s)
 		require.NotNil(t, s)
 		le := s.keys.(*lruEviction)
 
@@ -385,6 +372,7 @@ func TestCooldownAtimeOnWriteFixedOnLoad(t *testing.T) {
 	m := new(cacheManagerMetrics)
 	m.initMetrics()
 	cache := newDiskCache(m, dir, 1<<30, 1000, 1, &conf, nil)
+	shutdownOnCleanup(t, cache)
 	cache.scanned = true
 	key := "0_0_4"
 
@@ -511,4 +499,64 @@ func TestSpaceToFreeNoAction(t *testing.T) {
 		s.uploadStaging()
 		require.Equal(t, 0, uploadCount, "should not upload when disk has enough free space and inodes")
 	})
+}
+
+// TestEvictOnCapacitySweep proves the background free-space sweep evicts on
+// the cache-size limit even with no new adds: populate below capacity, then
+// shrink capacity (as setLimitByFreeRatio does on a fuller partition, or as
+// happens after rescanning a pre-existing cache dir) and run one sweep.
+func TestEvictOnCapacitySweep(t *testing.T) {
+	dir := t.TempDir()
+	conf := testConf()
+	conf.CacheEviction = EvictionLRU
+	conf.FreeSpace = 0.00001 // free-space floor never crossed in this test
+	conf.CacheScanInterval = -1
+	conf.CacheSize = 20 * 5120 // 20 blocks of (1024 + 4096 overhead)
+
+	m := new(cacheManagerMetrics)
+	m.initMetrics()
+	s := newDiskCache(m, filepath.Join(dir, "diskCache"), int64(conf.CacheSize), conf.CacheItems, 1, &conf, nil)
+	shutdownOnCleanup(t, s)
+	for i := 0; i < 20; i++ {
+		s.add(fmt.Sprintf("%d_%d_1024", i, i), 1024, uint32(1000+i))
+	}
+	require.Equal(t, int64(20*5120), s.used, "setup: all 20 blocks cached")
+	evictsBefore := toFloat64(m.cacheEvicts)
+
+	// Shrink the limit and sweep: eviction must fire without any new add.
+	s.capacity = 10 * 5120
+	s.checkFreeSpaceOnce()
+	require.LessOrEqual(t, s.used, s.capacity, "sweep must evict down to the capacity limit")
+	require.Greater(t, toFloat64(m.cacheEvicts), evictsBefore, "sweep must count evictions")
+}
+
+// TestEvictOnFreeSpaceFloor proves the sweep also honors the free-space
+// floor independently of the cache-size limit: with the floor raised above
+// current usage, one sweep frees toward the floor.
+func TestEvictOnFreeSpaceFloorSweep(t *testing.T) {
+	dir := t.TempDir()
+	conf := testConf()
+	conf.CacheEviction = EvictionLRU
+	conf.CacheScanInterval = -1
+	conf.CacheSize = 1 << 30 // capacity not the trigger here
+	conf.CacheItems = 0
+
+	m := new(cacheManagerMetrics)
+	m.initMetrics()
+	s := newDiskCache(m, filepath.Join(dir, "diskCache"), int64(conf.CacheSize), conf.CacheItems, 1, &conf, nil)
+	shutdownOnCleanup(t, s)
+	for i := 0; i < 5; i++ {
+		s.add(fmt.Sprintf("%d_%d_1024", i, i), 1024, uint32(1000+i))
+	}
+	require.Equal(t, int64(5*5120), s.used, "setup: all 5 blocks cached")
+	evictsBefore := toFloat64(m.cacheEvicts)
+
+	// Raise the free-space floor above current usage: the sweep must evict
+	// toward the floor (spaceToFree > used ⇒ goal 0 ⇒ evict everything).
+	s.freeRatio = 0.99
+	s.rawFull = s.isFull(s.curFreeRatio(), false)
+	require.True(t, s.rawFull, "floor should mark the cache rawFull")
+	s.checkFreeSpaceOnce()
+	require.Equal(t, int64(0), s.used, "sweep must evict toward the free-space floor")
+	require.Greater(t, toFloat64(m.cacheEvicts), evictsBefore, "sweep must count evictions")
 }

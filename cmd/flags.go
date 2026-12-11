@@ -319,9 +319,22 @@ func dataCacheFlags() []cli.Flag {
 			Name:  "rdma-network",
 			Usage: "RDMA NIC(s) for cache data path, e.g. eth1:eth2 or ib0 (enterprise parity; requires RDMA NICs + rdma-core on every group node; falls back to TCP on connection failure and retries RDMA after 5m)",
 		},
+		&cli.StringFlag{
+			Name:  "rdma-proto",
+			Value: "rsockets",
+			Usage: "RDMA transport protocol when --rdma-network is set: rsockets (default, experimental) or verbs (native RC QPs; requires -tags rdma binary). Explicit selection; never switched automatically",
+		},
 		&cli.BoolFlag{
 			Name:  "fill-group-cache",
 			Usage: "send uploaded blocks to their cache group owners (best-effort, no guarantee)",
+		},
+		&cli.BoolFlag{
+			Name:  "peer-range-read",
+			Usage: "serve small random reads (<= blocksize/4) positionally from the cache-group owner's cached block instead of fetching whole blocks; falls back to the standard paths on any error (fork extension, see docs/LOW_LATENCY_CACHE_REVIEW.md)",
+		},
+		&cli.StringFlag{
+			Name:  "read-socket",
+			Usage: "unix socket path for the FUSE-bypassing read service (fork extension; clients use pkg/readsvc for Open/ReadAt/BatchReadAt against this mount's caches)",
 		},
 	})
 }
@@ -330,7 +343,7 @@ func metaFlags() []cli.Flag {
 	return addCategories("META", []cli.Flag{
 		&cli.StringFlag{
 			Name:  "subdir",
-			Usage: "mount a sub-directory as root",
+			Usage: "mount a sub-directory as root (will be created if absent, unless read-only)",
 		},
 		&cli.StringFlag{
 			Name:  "backup-meta",
@@ -345,6 +358,11 @@ func metaFlags() []cli.Flag {
 			Name:  "heartbeat",
 			Value: "12s",
 			Usage: "interval to send heartbeat; it's recommended that all clients use the same heartbeat value",
+		},
+		&cli.StringFlag{
+			Name:  "session-timeout",
+			Value: "0",
+			Usage: "a session not refreshed for this long is considered stale and its locks are released (at least 5 heartbeats, 0 means 5 heartbeats)",
 		},
 		&cli.BoolFlag{
 			Name:  "read-only",

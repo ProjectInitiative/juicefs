@@ -27,7 +27,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -40,9 +39,11 @@ import (
 	"github.com/urfave/cli/v2"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
+	"github.com/juicedata/juicefs/pkg/fs"
 	"github.com/juicedata/juicefs/pkg/gcache"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/metric"
+	"github.com/juicedata/juicefs/pkg/readsvc"
 	"github.com/juicedata/juicefs/pkg/usage"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/version"
@@ -299,6 +300,7 @@ func getVfsConf(c *cli.Context, metaConf *meta.Config, format *meta.Format, chun
 		PPid:            os.Getppid(),
 		UMask:           0xFFFF,
 		HideInternal:    c.Bool("hide-internal"),
+		NoInternal:      c.Bool("no-internal"),
 	}
 
 	if c.IsSet("umask") {
@@ -343,6 +345,7 @@ func getMetaConf(c *cli.Context, mp string, readOnly bool) *meta.Config {
 	conf.OpenCache = utils.Duration(c.String("open-cache"))
 	conf.OpenCacheLimit = c.Uint64("open-cache-limit")
 	conf.Heartbeat = utils.Duration(c.String("heartbeat"))
+	conf.SessionTimeout = utils.Duration(c.String("session-timeout"))
 	conf.MountPoint = mp
 	conf.Subdir = c.String("subdir")
 	conf.SkipDirMtime = utils.Duration(c.String("skip-dir-mtime"))
@@ -415,10 +418,10 @@ func getChunkConf(c *cli.Context, format *meta.Format) *chunk.Config {
 		chunkConf.Readahead = 8 * chunkConf.BlockSize
 	}
 
-	if chunkConf.UploadLimit == 0 {
+	if !c.IsSet("upload-limit") {
 		chunkConf.UploadLimit = format.UploadLimit * 1e6 / 8
 	}
-	if chunkConf.DownloadLimit == 0 {
+	if !c.IsSet("download-limit") {
 		chunkConf.DownloadLimit = format.DownloadLimit * 1e6 / 8
 	}
 	chunkConf.SelfCheck(format.UUID)
@@ -449,46 +452,6 @@ func initBackgroundTasks(c *cli.Context, vfsConf *vfs.Config, metaConf *meta.Con
 	if !c.Bool("no-usage-report") {
 		go usage.ReportUsage(m, version.Version())
 	}
-}
-
-type storageHolder struct {
-	object.ObjectStorage
-	fmt meta.Format
-}
-
-func (h *storageHolder) Shutdown() {
-	object.Shutdown(h.ObjectStorage)
-}
-
-func NewReloadableStorage(format *meta.Format, cli meta.Meta, patch func(*meta.Format)) (object.ObjectStorage, error) {
-	if patch != nil {
-		patch(format)
-	}
-	blob, err := createStorage(*format)
-	if err != nil {
-		return nil, err
-	}
-	holder := &storageHolder{
-		ObjectStorage: blob,
-		fmt:           *format, // keep a copy to find the change
-	}
-	cli.OnReload(func(new *meta.Format) {
-		if patch != nil {
-			patch(new)
-		}
-		old := &holder.fmt
-		if new.Storage != old.Storage || new.Bucket != old.Bucket || new.AccessKey != old.AccessKey || new.SecretKey != old.SecretKey || new.SessionToken != old.SessionToken || new.Tiers[0].Sc != old.Tiers[0].Sc || !reflect.DeepEqual(new.Tiers, old.Tiers) {
-			logger.Infof("found new configuration: storage=%q bucket=%q ak=%q storageClass=%q tiers=%v", new.Storage, new.Bucket, new.AccessKey, new.Tiers[0].Sc, new.Tiers)
-			newBlob, err := createStorage(*new)
-			if err != nil {
-				logger.Warnf("object storage: %s", err)
-				return
-			}
-			holder.ObjectStorage = newBlob
-			holder.fmt = *new
-		}
-	})
-	return holder, nil
 }
 
 func insideContainer() bool {
@@ -614,7 +577,7 @@ func mount(c *cli.Context) error {
 	vfsConf := getVfsConf(c, metaConf, format, chunkConf)
 	setFuseOption(c, format, vfsConf)
 	if stage == 0 || stage == 3 {
-		blob, err = NewReloadableStorage(format, metaCli, updateFormat(c))
+		blob, err = fs.NewReloadableStorage(format, metaCli, updateFormat(c))
 		if err != nil {
 			return fmt.Errorf("object storage: %s", err)
 		}
@@ -668,8 +631,8 @@ func mount(c *cli.Context) error {
 		vfsConf.StatePath = fmt.Sprintf("/tmp/state%d.json", os.Getppid())
 	}
 
-	if st := metaCli.Chroot(meta.Background(), metaConf.Subdir); st != 0 {
-		return st
+	if st := metaCli.Chroot(meta.Background(), metaConf.Subdir, false); st != 0 {
+		return fmt.Errorf("chroot to %q: %s", metaConf.Subdir, st)
 	}
 	// Wrap the default registry, all prometheus.MustRegister() calls should be afterwards
 	registerer, registry := wrapRegister(c, mp, format.Name)
@@ -681,6 +644,8 @@ func mount(c *cli.Context) error {
 	// twice (supervisor stage-0 + worker), and only the worker serves data.
 	// Registering both would poison the registry with dead listener addrs.
 	var gmgr *gcache.Manager
+	var grc *gcache.RingClient // kept for the post-NewCachedStore peer-range wiring
+	var grange string
 	if groups := c.StringSlice("cache-group"); len(groups) > 0 && os.Getenv("_FUSE_FD_COMM") != "" {
 		if len(groups) > 1 {
 			logger.Warnf("multiple cache groups given; using first group %q for placement (v1 limitation)", groups[0])
@@ -695,6 +660,7 @@ func mount(c *cli.Context) error {
 			NoSharing:     c.Bool("no-sharing"),
 			FillOnUpload:  c.Bool("fill-group-cache"),
 			RdmaNics:      parseRdmaNics(c.String("rdma-network")),
+			RdmaProto:     c.String("rdma-proto"),
 		}
 		greg, err := meta.NewGcacheRegistryFromMeta(metaCli)
 		if err != nil {
@@ -706,19 +672,41 @@ func mount(c *cli.Context) error {
 			gmgr = gcache.NewManager(gcfg, greg, nil)
 			rc := gcache.NewRingClient(gcfg.RPCTimeout, gcache.DefaultMaxFailures, gmgr.UUID())
 			rc.SetKick(gmgr.Kick)
+			grc = rc
+			grange = groups[0]
 			// Placement runs over the FULL member set (AllMembers, self
 			// included) so every node derives the same owner per key; the
 			// client then skips self-owned keys (served locally instead).
 			group := groups[0] // v1: single-group placement
 			if len(gcfg.RdmaNics) > 0 {
-				rt, rerr := gcache.DialRDMA()
+				proto := c.String("rdma-proto")
+				if proto == "" {
+					proto = "rsockets"
+				}
+				var rt *gcache.RdmaTransport
+				var vt *gcache.VerbsTransport
+				var rerr error
+				switch proto {
+				case "rsockets":
+					rt, rerr = gcache.DialRDMA()
+					if rerr == nil {
+						rc.SetRDMA(rt)
+						logger.Infof("gcache rdma transport enabled (%s)", rt.Name())
+					}
+				case "verbs":
+					vt, rerr = gcache.DialVerbs()
+					if rerr == nil {
+						rc.SetRDMA(vt)
+						logger.Infof("gcache rdma transport enabled (%s)", vt.Name())
+					}
+				default:
+					logger.Fatalf("invalid --rdma-proto %q (want rsockets|verbs)", proto)
+				}
 				if rerr != nil {
 					// Enterprise parity: --rdma-network requested but
 					// RDMA userland/hardware is unavailable => fatal.
-					logger.Fatalf("rdma-network %v unavailable: %s", gcfg.RdmaNics, rerr)
+					logger.Fatalf("rdma-network %v (%s) unavailable: %s", gcfg.RdmaNics, proto, rerr)
 				}
-				rc.SetRDMA(rt)
-				logger.Infof("gcache rdma transport enabled (%s)", rt.Name())
 			}
 			blob = gcache.NewRingStorage(blob, rc, func(string) []gcache.Member { return gmgr.AllMembers(group) }, gmgr.UUID())
 			gcache.SetFillOnStorage(blob, c.Bool("fill-group-cache"))
@@ -729,6 +717,16 @@ func mount(c *cli.Context) error {
 	}
 
 	store := chunk.NewCachedStore(blob, *chunkConf, registerer)
+
+	// gcache (community fork): opt-in peer ranged reads for small random
+	// reads (--peer-range-read). Wired after the store exists; any loader
+	// failure falls back to the standard read paths inside rSlice.ReadAt.
+	if grc != nil && c.Bool("peer-range-read") {
+		chunk.SetPeerRangeLoaderOnStore(store, func(ctx context.Context, key string, off int64, buf []byte) (int, error) {
+			return grc.RangeRead(ctx, grange, key, off, buf, gmgr.AllMembers(grange))
+		})
+		logger.Infof("cache group peer ranged reads enabled (<= %d bytes per read)", int64(chunkConf.BlockSize)/4)
+	}
 
 	// gcache (community fork): attach the peer-serving source now that the
 	// store exists, so this mount serves cached blocks to group members.
@@ -757,9 +755,31 @@ func mount(c *cli.Context) error {
 		}
 	}
 
-	metaCli.OnReload(func(fmt *meta.Format) {
+	// gcache (community fork): opt-in FUSE-bypassing read service. It shares
+	// the mount's meta client + chunk store, so every cache (page, disk,
+	// cache-group peers, ranged reads) applies identically to readsvc reads.
+	if sockPath := c.String("read-socket"); sockPath != "" {
+		rfs, err := fs.NewFileSystem(vfsConf, metaCli, store, registry)
+		if err != nil {
+			logger.Warnf("read service disabled: %s", err)
+		} else {
+			_ = os.Remove(sockPath) // stale socket from an unclean exit
+			if ln, lerr := net.Listen("unix", sockPath); lerr != nil {
+				logger.Warnf("read service listen %s: %s", sockPath, lerr)
+			} else {
+				_ = os.Chmod(sockPath, 0o660)
+				srv := readsvc.NewServer(&readsvc.FSBackend{FS: rfs}, sockPath)
+				go func() { _ = srv.Serve(context.Background(), ln) }()
+				defer srv.Close()
+				logger.Infof("read service listening on %s", sockPath)
+			}
+		}
+	}
+
+	metaCli.OnReload(func(fmt *meta.Format) error {
 		updateFormat(c)(fmt)
 		store.UpdateLimit(fmt.UploadLimit, fmt.DownloadLimit)
+		return nil
 	})
 	v := vfs.NewVFS(vfsConf, metaCli, store, registerer, registry)
 	installHandler(metaCli, mp, v, blob)

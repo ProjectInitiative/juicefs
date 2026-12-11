@@ -19,14 +19,10 @@ package vfs
 import (
 	"compress/gzip"
 	"context"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
-	"strings"
-	"syscall"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/meta"
@@ -69,7 +65,8 @@ func Backup(m meta.Meta, blob object.ObjectStorage, interval time.Duration, skip
 		}
 		if now := time.Now(); now.Sub(last) >= interval {
 			var iused, dummy uint64
-			_ = m.StatFS(ctx, meta.RootInode, &dummy, &dummy, &iused, &dummy)
+			// Use inode 0 to count the whole volume even with --subdir.
+			_ = m.StatFS(ctx, 0, &dummy, &dummy, &iused, &dummy)
 			if interval <= time.Hour {
 				if iused > 1e6 {
 					logger.Warnf("backup metadata skipped because of too many inodes: %d %s; "+
@@ -100,30 +97,29 @@ func Backup(m meta.Meta, blob object.ObjectStorage, interval time.Duration, skip
 
 func backup(m meta.Meta, blob object.ObjectStorage, now time.Time, fast, skipTrash bool) (string, error) {
 	name := "dump-" + now.UTC().Format("2006-01-02-150405") + ".json.gz"
-	localDir := os.TempDir()
-	if !strings.HasSuffix(localDir, "/") {
-		localDir += "/"
-	}
-	fp, err := os.Create(filepath.Join(localDir, "meta", name))
-	if errors.Is(err, syscall.ENOENT) || (errors.Is(err, syscall.ENOTDIR) && runtime.GOOS == "windows") {
-		if err = os.MkdirAll(filepath.Join(localDir, "meta"), 0755); err != nil {
-			return "", err
-		}
-		fp, err = os.Create(filepath.Join(localDir, "meta", name))
-	}
+	// Other volumes may back up in the same second on this host.
+	localDir, err := os.MkdirTemp("", "juicefs-backup-")
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(fp.Name())
+	defer os.RemoveAll(localDir)
+	if err = os.Mkdir(filepath.Join(localDir, "meta"), 0755); err != nil {
+		return "", err
+	}
+	fp, err := os.Create(filepath.Join(localDir, "meta", name))
+	if err != nil {
+		return "", err
+	}
 	defer fp.Close()
 	zw, _ := gzip.NewWriterLevel(fp, gzip.BestSpeed)
 	var threads = 2
 	if m.Name() == "tikv" {
 		threads = 10
 	}
-	err = m.DumpMeta(zw, 0, threads, false, fast, skipTrash) // force dump the whole tree
-	_ = zw.Close()
-	if err != nil {
+	if err = m.DumpMeta(zw, 0, threads, false, fast, skipTrash); err != nil { // force dump the whole tree
+		return "", err
+	}
+	if err = zw.Close(); err != nil {
 		return "", err
 	}
 	size, err := fp.Seek(0, io.SeekCurrent)
@@ -132,7 +128,7 @@ func backup(m meta.Meta, blob object.ObjectStorage, now time.Time, fast, skipTra
 	}
 
 	fpath := "meta/" + name
-	disk, err := object.CreateStorage("file", localDir, "", "", "")
+	disk, err := object.CreateStorage("file", localDir+"/", "", "", "")
 	if err != nil {
 		return "", err
 	}
@@ -141,8 +137,8 @@ func backup(m meta.Meta, blob object.ObjectStorage, now time.Time, fast, skipTra
 }
 
 func cleanupBackups(blob object.ObjectStorage, now time.Time) {
-	blob = object.WithPrefix(blob, "meta/")
-	ch, err := object.ListAll(context.TODO(), blob, "", "", true, false)
+	blob = object.WithPrefix(object.WithRetry(blob), "meta/")
+	ch, err := object.ListAll(object.WithUnorderedList(context.TODO()), blob, "", "", true)
 	if err != nil {
 		logger.Warnf("listAll prefix meta/: %s", err)
 		return

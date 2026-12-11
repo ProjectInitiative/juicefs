@@ -28,13 +28,19 @@ import (
 // Member describes one cache-group member (a mount process serving cache).
 // JSON-serialized into the registry (see CONTRACT.md §5).
 type Member struct {
-	UUID     string   `json:"uuid"`                          // member session uuid (registry key)
-	Addr     string   `json:"addr"`                          // primary host:port for the peer RPC listener (TCP)
-	Addrs    []string `json:"addrs,omitempty"`                // all dialable endpoints (direct-ring fabrics; Addr is element 0)
-	RdmaAddr string   `json:"rdmaAddr,omitempty"`             // host:port for the RDMA listener ("" = TCP-only member)
-	Weight   int      `json:"weight"`                        // relative cache capacity (default 1)
-	Version  string   `json:"version"`                       // juicefs version, informational
-	TS       int64    `json:"ts"`                            // unix seconds of last heartbeat
+	UUID     string   `json:"uuid"`               // member session uuid (registry key)
+	Addr     string   `json:"addr"`               // primary host:port for the peer RPC listener (TCP)
+	Addrs    []string `json:"addrs,omitempty"`    // all dialable endpoints (direct-ring fabrics; Addr is element 0)
+	RdmaAddr string   `json:"rdmaAddr,omitempty"` // host:port for the RDMA listener ("" = TCP-only member)
+	// RdmaAddrs holds link-specific RDMA endpoints: switchless rings expose
+	// one isolated subnet PER PEER PAIR, so a node's reachable RDMA address
+	// differs per peer (chronometer is 172.16.5.55 toward sextant but
+	// 172.16.7.55 toward octant). Clients try each in order; RdmaAddr (when
+	// set) is tried first. Switched fabrics usually need only one.
+	RdmaAddrs []string `json:"rdmaAddrs,omitempty"`
+	Weight   int      `json:"weight"`             // relative cache capacity (default 1)
+	Version  string   `json:"version"`            // juicefs version, informational
+	TS       int64    `json:"ts"`                 // unix seconds of last heartbeat
 }
 
 // Stale returns true when the member's heartbeat is older than maxAge.
@@ -77,7 +83,20 @@ const (
 	MsgError     uint8 = 0x03
 	MsgBlockPush uint8 = 0x04 // client→server: store block bytes (--fill-group-cache)
 	MsgBlockDrop uint8 = 0x05 // client→server: drop cached copy of key (delete-broadcast)
+	// MsgRangeReq (fork extension, backward compatible): fetch exactly
+	// [off, off+len) of a block. Body: key (klen bytes) || off u64 || len u64;
+	// header plen = 16 (the trailing pair). The response is a standard
+	// MsgBlockResp with algo=WireRaw whose payload is the requested slice of
+	// the block's RAW bytes (decompressed, post-decrypt — exactly what the
+	// owner's local-cache ReadAt would return). Old servers reject the
+	// unknown type with an error frame + conn close; clients memoize that per
+	// peer and fall back (see RingClient.RangeRead).
+	MsgRangeReq uint8 = 0x06
 )
+
+// maxRangePayload bounds one ranged request (4 KiB-class random reads; larger
+// requests should use the full-block path).
+const maxRangePayload = 4 << 20
 
 // Payload format flags carried in the response header 'algo' byte.
 // The wire ALWAYS carries volume-format bytes (what storage.Get would return):

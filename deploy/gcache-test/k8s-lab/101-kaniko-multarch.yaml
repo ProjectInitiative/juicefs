@@ -1,0 +1,153 @@
+# 101-kaniko-multarch.yaml — multi-arch CSI image build plan (pattern; do not
+# run without the preconditions in the comment header).
+#
+# Builds ProjectInitiative/juicefs branch `fresh/gcache-distributed-2026-12`
+# (head 37e16868) into juicefs-gcache-csi:<head>-{arm64,amd64} using
+# deploy/csi/Dockerfile (the same Dockerfile as the live ring image), natively
+# per-arch (no QEMU), inside the llm-test namespace, then assembles the
+# manifest list. Mirrors the proven 10-build.yaml / MODEL_CACHE_MVP.md flow:
+# build context = git tarball served from a LAN host (external DNS to
+# codeload.github.com is unreliable from the cluster), push to the in-cluster
+# registry, pin by digest in the homelab ConfigMap.
+#
+# Preconditions (parent session):
+#   1. Serve the branch tarball on a LAN-reachable host and record its sha256:
+#        git archive --format=tar.gz -o /srv/www/jfs-fresh-37e16868.tar.gz 37e16868
+#        sha256sum /srv/www/jfs-fresh-37e16868.tar.gz
+#   2. Registry push secret in llm-test:
+#        kubectl -n llm-test create secret generic kaniko-push \
+#          --from-file=.dockerconfigjson=<config.json>
+#      (the local registry is HTTP; --insecure below covers it)
+#   3. arm64: any DGX ring node not hosting an active Mount Pod under test;
+#      amd64: a capstan node (native amd64, matches deploy/csi/Dockerfile).
+#   4. After both Jobs: assemble + push the manifest list, then pin
+#      juicefs-gcache-csi:37e16868-arm64@sha256:<digest> in the homelab
+#      ConfigMap (format in the report). Never pin the multi-arch list tag
+#      with a single-digest reference.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: jfs-csi-build-37e16868-arm64
+  namespace: llm-test
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 7200
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      restartPolicy: Never
+      containers:
+      - name: kaniko
+        image: gcr.io/kaniko-project/executor:debug
+        args:
+        - --dockerfile=deploy/csi/Dockerfile
+        - --context=dir:///workspace/src
+        - --destination=local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:37e16868-arm64
+        - --insecure
+        - --push-retry=3
+        - --snapshot-mode=redo
+        - --cache=false
+        volumeMounts:
+        - { name: src,   mountPath: /workspace/src }
+        - { name: push,  mountPath: /kaniko/.docker }
+      initContainers:
+      - name: fetch-src
+        image: curlimages/curl:latest
+        command: ["sh","-c"]
+        args:
+        - |
+          set -eux
+          curl -fsSL http://<lan-host>:<port>/jfs-fresh-37e16868.tar.gz -o /tmp/src.tgz
+          echo "<tarball-sha256>  /tmp/src.tgz" | sha256sum -c -
+          mkdir -p /workspace/src
+          tar xzf /tmp/src.tgz -C /workspace/src
+        volumeMounts:
+        - { name: src, mountPath: /workspace/src }
+      volumes:
+      - name: src
+        emptyDir: {}
+      - name: push
+        secret:
+          secretName: kaniko-push
+          items: [{ key: .dockerconfigjson, path: config.json }]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: jfs-csi-build-37e16868-amd64
+  namespace: llm-test
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 7200
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      restartPolicy: Never
+      containers:
+      - name: kaniko
+        image: gcr.io/kaniko-project/executor:debug
+        args:
+        - --dockerfile=deploy/csi/Dockerfile
+        - --context=dir:///workspace/src
+        - --destination=local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi:37e16868-amd64
+        - --insecure
+        - --push-retry=3
+        - --snapshot-mode=redo
+        - --cache=false
+        volumeMounts:
+        - { name: src,   mountPath: /workspace/src }
+        - { name: push,  mountPath: /kaniko/.docker }
+      initContainers:
+      - name: fetch-src
+        image: curlimages/curl:latest
+        command: ["sh","-c"]
+        args:
+        - |
+          set -eux
+          curl -fsSL http://<lan-host>:<port>/jfs-fresh-37e16868.tar.gz -o /tmp/src.tgz
+          echo "<tarball-sha256>  /tmp/src.tgz" | sha256sum -c -
+          mkdir -p /workspace/src
+          tar xzf /tmp/src.tgz -C /workspace/src
+        volumeMounts:
+        - { name: src, mountPath: /workspace/src }
+      volumes:
+      - name: src
+        emptyDir: {}
+      - name: push
+        secret:
+          secretName: kaniko-push
+          items: [{ key: .dockerconfigjson, path: config.json }]
+---
+# Manifest-list assembly (run after both arch Jobs complete). Uses crane's
+# index append so no docker daemon is required; runs on the amd64 pool.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: jfs-csi-manifest-37e16868
+  namespace: llm-test
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 7200
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      restartPolicy: Never
+      containers:
+      - name: crane
+        image: gcr.io/go-containerregistry/crane:debug
+        command: ["sh","-c"]
+        args:
+        - |
+          set -eux
+          R=local-registry.registry.svc.cluster.local:5000/homelab/juicefs-gcache-csi
+          crane index append --insecure \
+            -t $R:37e16868 \
+            -m $R:37e16868-amd64 \
+            -m $R:37e16868-arm64
+          crane digest --insecure $R:37e16868-amd64
+          crane digest --insecure $R:37e16868-arm64

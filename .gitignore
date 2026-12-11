@@ -47,4 +47,7 @@ test*.bak
 /juicefs.lite
 dist/
 juicefs.egg-info/
-pkg/meta/jfs-load-dump/
+pkg/meta/jfs-load-dump/latencybench
+
+# fork build artifact (tools/latencybench)
+/latencybench

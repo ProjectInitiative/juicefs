@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"runtime"
@@ -41,6 +42,8 @@ import (
 	"time"
 
 	"github.com/dustin/go-humanize"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"xorm.io/xorm"
 	"xorm.io/xorm/log"
 	"xorm.io/xorm/names"
@@ -399,6 +402,26 @@ func (m *dbMeta) initStatement() {
 			 VALUES (?, ?, ?)
 			 ON DUPLICATE KEY UPDATE
 			 size=?, refs=?`, m.tablePrefix)
+	m.statement[`
+			 INSERT INTO dir_stats (inode, data_length, used_space, used_inodes)
+			 VALUES (?, ?, ?, ?)
+			 ON CONFLICT (inode)
+			 DO UPDATE SET data_length=?, used_space=?, used_inodes=?`] =
+		fmt.Sprintf(`
+			 INSERT INTO %sdir_stats (inode, data_length, used_space, used_inodes)
+			 VALUES (?, ?, ?, ?)
+			 ON CONFLICT (inode)
+			 DO UPDATE SET data_length=?, used_space=?, used_inodes=?`, m.tablePrefix)
+	m.statement[`
+			 INSERT INTO dir_stats (inode, data_length, used_space, used_inodes)
+			 VALUES (?, ?, ?, ?)
+			 ON DUPLICATE KEY UPDATE
+			 data_length=?, used_space=?, used_inodes=?`] =
+		fmt.Sprintf(`
+			 INSERT INTO %sdir_stats (inode, data_length, used_space, used_inodes)
+			 VALUES (?, ?, ?, ?)
+			 ON DUPLICATE KEY UPDATE
+			 data_length=?, used_space=?, used_inodes=?`, m.tablePrefix)
 	m.statement["edge.inode=node.inode"] = fmt.Sprintf("%sedge.inode=%snode.inode", m.tablePrefix, m.tablePrefix)
 	m.statement["edge.id"] = fmt.Sprintf("%sedge.id", m.tablePrefix)
 	m.statement["edge.name"] = fmt.Sprintf("%sedge.name", m.tablePrefix)
@@ -545,6 +568,15 @@ func newSQLMeta(driver, addr string, conf *Config) (Meta, error) {
 	return m, nil
 }
 
+func (m *dbMeta) InitMetrics(reg prometheus.Registerer) {
+	m.baseMeta.InitMetrics(reg)
+	if reg != nil {
+		if err := reg.Register(collectors.NewDBStatsCollector(m.db.DB().DB, "metadata")); err != nil {
+			logger.Warnf("Register SQL connection pool metrics: %s", err)
+		}
+	}
+}
+
 func (m *dbMeta) Shutdown() error {
 	m.of.close()
 	return m.db.Close()
@@ -640,7 +672,9 @@ func (m *dbMeta) doInit(format *Format, force bool) error {
 				if err != nil {
 					return err
 				}
-				m.genLog(Background(), s, time.Now().UnixNano(), "INIT_ENABLE_DIRSTATS()")
+				if format.ChangeLog {
+					m.doGenLog(Background(), s, time.Now().UnixNano(), "INIT_ENABLE_DIRSTATS()")
+				}
 				return nil
 			})
 			if err != nil {
@@ -654,7 +688,9 @@ func (m *dbMeta) doInit(format *Format, force bool) error {
 				if err != nil {
 					return err
 				}
-				m.genLog(Background(), s, time.Now().UnixNano(), "INIT_ENABLE_USERGROUPQUOTA()")
+				if format.ChangeLog {
+					m.doGenLog(Background(), s, time.Now().UnixNano(), "INIT_ENABLE_USERGROUPQUOTA()")
+				}
 				return nil
 			})
 			if err != nil {
@@ -671,7 +707,6 @@ func (m *dbMeta) doInit(format *Format, force bool) error {
 		return fmt.Errorf("json: %s", err)
 	}
 
-	m.setFormat(format)
 	n := &node{
 		Type:   TypeDirectory,
 		Nlink:  2,
@@ -682,7 +717,7 @@ func (m *dbMeta) doInit(format *Format, force bool) error {
 	n.setAtime(now)
 	n.setMtime(now)
 	n.setCtime(now)
-	return m.txn(func(s *xorm.Session) error {
+	err = m.txn(func(s *xorm.Session) error {
 		if format.TrashDays > 0 {
 			ok2, err := s.ForUpdate().Get(&node{Inode: TrashInode})
 			if err != nil {
@@ -720,6 +755,11 @@ func (m *dbMeta) doInit(format *Format, force bool) error {
 		}
 		return mustInsert(s, n, &cs)
 	})
+	if err != nil {
+		return err
+	}
+	m.setFormat(format)
+	return nil
 }
 
 func (m *dbMeta) cacheACLs(ctx Context) error {
@@ -1034,6 +1074,21 @@ func mustInsert(s *xorm.Session, beans ...interface{}) error {
 	return nil
 }
 
+// mustInsertBatch is like mustInsert, but beans must belong to the same table
+// and are written with multi-row INSERT statements instead of one per row.
+func (m *dbMeta) mustInsertBatch(s *xorm.Session, beans []interface{}) error {
+	batch := min(200, m.getTxnBatchNum())
+	for start := 0; start < len(beans); start += batch {
+		end := min(start+batch, len(beans))
+		if n, err := s.Insert(beans[start:end]); err != nil {
+			return err
+		} else if d := end - start - int(n); d > 0 {
+			return fmt.Errorf("%d records not inserted: %+v", d, beans[start:end])
+		}
+	}
+	return nil
+}
+
 func (m *dbMeta) batchUpdateChunkRefs(s *xorm.Session, chunkRefDeltas map[uint64]int) error {
 	if len(chunkRefDeltas) == 0 {
 		return nil
@@ -1080,6 +1135,10 @@ func (m *dbMeta) genLog(ctx Context, s *xorm.Session, ns int64, op string, args 
 	if !m.getFormat().ChangeLog {
 		return
 	}
+	m.doGenLog(ctx, s, ns, op, args...)
+}
+
+func (m *dbMeta) doGenLog(ctx Context, s *xorm.Session, ns int64, op string, args ...any) {
 	op = fmt.Sprintf(op, args...)
 	log := fmt.Sprintf("%d.%09d|%s|(%d,%d)", ns/1e9, ns%1e9, op, m.sid, m.getTxnId())
 	err := mustInsert(s, &changeLog{Entry: log})
@@ -1103,9 +1162,14 @@ func (m *dbMeta) sqlChangelogRewind() int {
 	return rewind
 }
 
-func (m *dbMeta) ScanChangelog(ctx Context, last int64, handler func(ver int64, entry string) error) error {
+func (m *dbMeta) changelogScanStart(version int64) uint64 {
+	return uint64(max(int64(0), version-int64(m.sqlChangelogRewind()))) + 1
+}
+
+func (m *dbMeta) ScanChangelog(ctx Context, opt *ChangelogScanOption, handler func(ver int64, entry string) error) error {
 	const batchSize = 1000
 	rewind := m.sqlChangelogRewind()
+	last := opt.From
 	if last == 0 {
 		var maxLog changeLog
 		if ok, err := m.db.Desc("id").Limit(1).Get(&maxLog); err != nil {
@@ -1115,7 +1179,10 @@ func (m *dbMeta) ScanChangelog(ctx Context, last int64, handler func(ver int64, 
 		}
 		logger.Infof("last version is %d", last)
 	}
-	seen := make(map[int64]struct{})
+	seen := make(map[int64]struct{}, len(opt.Seen))
+	for id := range opt.Seen {
+		seen[int64(id)] = struct{}{}
+	}
 	for {
 		if ctx.Canceled() {
 			return context.Canceled
@@ -1146,6 +1213,9 @@ func (m *dbMeta) ScanChangelog(ctx Context, last int64, handler func(ver int64, 
 			}
 		}
 		if len(logs) < rewind+batchSize {
+			if !opt.Follow {
+				return nil
+			}
 			time.Sleep(time.Millisecond * 100)
 		}
 	}
@@ -1241,6 +1311,12 @@ func (m *dbMeta) shouldRetry(err error) bool {
 		logger.Warnf("transaction failed: %s, will retry it. please increase the max number of connections in your database, or use a connection pool.", msg)
 		return true
 	}
+	// The connection to the database could not be established (DNS lookup, refused, timeout),
+	// so no statement of this transaction was sent.
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
 	switch m.Name() {
 	case "sqlite3":
 		return errors.Is(err, errBusy) || strings.Contains(msg, "database is locked")
@@ -1251,6 +1327,14 @@ func (m *dbMeta) shouldRetry(err error) bool {
 			strings.Contains(msg, "duplicate entry") || strings.Contains(msg, "error 1020 (hy000)") ||
 			strings.Contains(msg, "invalid connection") || strings.Contains(msg, "bad connection") || errors.Is(err, io.EOF) || strings.Contains(msg, "serialize access") // could not send data to client: No buffer space available
 	case "postgres":
+		// A database leader change (Patroni switchover/failover behind PgBouncer) answers
+		// 57P01 "terminating connection", then PgBouncer's "server_login_retry", then 25006 "read-only transaction"
+		// from the demoted node for a few seconds; retry them (txn retries ~40 s) instead of failing the open file for good.
+		if strings.Contains(msg, "sqlstate 57p01") || strings.Contains(msg, "server_login_retry") ||
+			strings.Contains(msg, "sqlstate 25006") || strings.Contains(msg, "sqlstate 57p03") ||
+			strings.Contains(msg, "failed to connect to") {
+			return true
+		}
 		if e, ok := err.(interface{ SafeToRetry() bool }); ok {
 			return e.SafeToRetry()
 		}
@@ -1550,7 +1634,7 @@ func (m *dbMeta) doSetAttr(ctx Context, inode Ino, set uint16, sugidclearmode ui
 		if curAttr.Parent > TrashInode {
 			return syscall.EPERM
 		}
-		now := time.Now()
+		now := m.now()
 
 		rule, err := m.getACL(s, curAttr.AccessACL)
 		if err != nil {
@@ -1579,7 +1663,7 @@ func (m *dbMeta) doSetAttr(ctx Context, inode Ino, set uint16, sugidclearmode ui
 			Update(&dirtyNode, &node{Inode: inode})
 		if err == nil {
 			m.parseAttr(&dirtyNode, attr)
-			m.genLog(ctx, s, now.UnixNano(), "SETATTR(%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d)", inode, set, sugidclearmode, attr.Uid, attr.Gid, attr.Mode, attr.Flags, attr.Atime, attr.Mtime, attr.Atimensec, attr.Mtimensec, attr.Ctime, attr.Ctimensec, attr.AccessACL)
+			m.genLog(ctx, s, now.UnixNano(), "SETATTR(%d,%d,%d,%s)", inode, set, sugidclearmode, attr.logFields())
 		}
 		return err
 	}, inode))
@@ -1652,7 +1736,7 @@ func (m *dbMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint64, 
 		}
 		delta.length = int64(length) - int64(nodeAttr.Length)
 		delta.space = align4K(length) - align4K(nodeAttr.Length)
-		if err := m.checkQuota(ctx, delta.space, 0, nodeAttr.Uid, nodeAttr.Gid, m.getParents(s, inode, nodeAttr.Parent)...); err != 0 {
+		if err := m.checkQuota(ctx, delta.space, 0, nodeAttr.Uid, nodeAttr.Gid, m.getParents(s, inode, nodeAttr.Parent, nodeAttr.Nlink)...); err != 0 {
 			return err
 		}
 		var zeroChunks []chunk
@@ -1687,7 +1771,7 @@ func (m *dbMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint64, 
 		}
 		oldLength := nodeAttr.Length
 		nodeAttr.Length = length
-		now := time.Now().UnixNano()
+		now := m.now().UnixNano()
 		nodeAttr.setMtime(now)
 		nodeAttr.setCtime(now)
 		if _, err = s.Cols("length", "mtime", "ctime", "mtimensec", "ctimensec").Update(&nodeAttr, &node{Inode: nodeAttr.Inode}); err != nil {
@@ -1734,10 +1818,10 @@ func (m *dbMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 		old := nodeAttr.Length
 		delta.length = int64(length) - int64(old)
 		delta.space = align4K(length) - align4K(old)
-		if err := m.checkQuota(ctx, delta.space, 0, nodeAttr.Uid, nodeAttr.Gid, m.getParents(s, inode, nodeAttr.Parent)...); err != 0 {
+		if err := m.checkQuota(ctx, delta.space, 0, nodeAttr.Uid, nodeAttr.Gid, m.getParents(s, inode, nodeAttr.Parent, nodeAttr.Nlink)...); err != 0 {
 			return err
 		}
-		now := time.Now().UnixNano()
+		now := m.now().UnixNano()
 		nodeAttr.Length = length
 		nodeAttr.setMtime(now)
 		nodeAttr.setCtime(now)
@@ -1746,22 +1830,25 @@ func (m *dbMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 		}
 		if mode&(fallocZeroRange|fallocPunchHole) != 0 && off < old {
 			off, size := off, size
-			if off+size > old {
+			if size > old-off {
 				size = old - off
 			}
 			for size > 0 {
 				indx := uint32(off / ChunkSize)
-				coff := off % ChunkSize
-				l := size
-				if coff+size > ChunkSize {
+				coff := uint32(off % ChunkSize)
+				l := uint32(ChunkSize)
+				if size < ChunkSize {
+					l = uint32(size)
+				}
+				if l > ChunkSize-coff {
 					l = ChunkSize - coff
 				}
-				err = m.appendSlice(s, inode, indx, marshalSlice(uint32(coff), 0, 0, 0, uint32(l)))
+				err = m.appendSlice(s, inode, indx, marshalSlice(coff, 0, 0, 0, l))
 				if err != nil {
 					return err
 				}
-				off += l
-				size -= l
+				off += uint64(l)
+				size -= uint64(l)
 			}
 		}
 		m.parseAttr(&nodeAttr, attr)
@@ -1818,6 +1905,32 @@ func (m *dbMeta) doReadlink(ctx Context, inode Ino, noatime bool) (atime int64, 
 		return e
 	}, inode)
 	return
+}
+
+func (m *dbMeta) nextTrashInode(ctx Context, s *xorm.Session, inode *Ino) error {
+	if m.replay.Load() != nil {
+		c := counter{Name: "nextTrash"}
+		ok, err := s.ForUpdate().Get(&c)
+		if err != nil {
+			return err
+		}
+		if next := int64(*inode - TrashInode); c.Value < next {
+			c.Value = next
+			if ok {
+				_, err = s.Cols("value").Update(&c, &counter{Name: "nextTrash"})
+			} else {
+				err = mustInsert(s, &c)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	} else if next, err := m.incrSessionCounter(s, "nextTrash", 1); err != nil {
+		return err
+	} else {
+		*inode = TrashInode + Ino(next)
+	}
+	return nil
 }
 
 func (m *dbMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, mode, cumask uint16, path string, inode *Ino, attr *Attr) syscall.Errno {
@@ -1877,10 +1990,8 @@ func (m *dbMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, mode
 			}
 			return syscall.EEXIST
 		} else if parent == TrashInode {
-			if next, err := m.incrSessionCounter(s, "nextTrash", 1); err != nil {
+			if err := m.nextTrashInode(ctx, s, inode); err != nil {
 				return err
-			} else {
-				*inode = TrashInode + Ino(next)
 			}
 		}
 
@@ -1925,14 +2036,14 @@ func (m *dbMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, mode
 
 		var updateParent bool
 		var nlinkAdjust int32
-		now := time.Now().UnixNano()
+		now := m.now().UnixNano()
 		if parent != TrashInode {
 			if _type == TypeDirectory {
 				pn.Nlink++
 				updateParent = true
 				nlinkAdjust++
 			}
-			if updateParent || time.Duration(now-pn.getMtime()) >= m.conf.SkipDirMtime {
+			if updateParent = m.shouldUpdateParent(parent, updateParent || time.Duration(now-pn.getMtime()) >= m.conf.SkipDirMtime); updateParent {
 				pn.setMtime(now)
 				pn.setCtime(now)
 				updateParent = true
@@ -1973,11 +2084,7 @@ func (m *dbMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, mode
 			}
 		}
 		m.parseAttr(&n, attr)
-		behavior := ctx.Value(CtxKey("behavior"))
-		if behavior == nil {
-			behavior = runtime.GOOS
-		}
-		m.genLog(ctx, s, now, "CREATE(%d,%s,%d,%d,%d,%d,%d,%s,%s,%t,%d):%d", parent, logEncode2(name), ctx.Uid(), ctx.Gid(), _type, mode, cumask, logEncode2(path), behavior, updateParent, attr.Rdev, *inode)
+		m.genLog(ctx, s, now, "CREATE(%d,%s,%d,%d,%d,%d,%d,%s,%s,%t,%d,%d):%d", parent, logEncode2(name), ctx.Uid(), ctx.Gid(), _type, mode, cumask, logEncode2(path), clientBehavior(ctx), updateParent, attr.Rdev, attr.Mode, *inode)
 		return nil
 	}))
 }
@@ -2117,7 +2224,7 @@ func (m *dbMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, skip
 		if err != nil {
 			return err
 		}
-		now := time.Now().UnixNano()
+		now := m.now().UnixNano()
 		if ok {
 			if ctx.Uid() != 0 && pn.Mode&01000 != 0 && ctx.Uid() != pn.Uid && ctx.Uid() != n.Uid {
 				return syscall.EACCES
@@ -2136,8 +2243,8 @@ func (m *dbMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, skip
 			n.setCtime(now)
 			if trash == 0 {
 				n.Nlink--
-				if n.Type == TypeFile && n.Nlink == 0 && m.sid > 0 {
-					opened = m.of.IsOpen(e.Inode)
+				if n.Type == TypeFile && n.Nlink == 0 && m.sessionID() > 0 {
+					opened = m.isOpen(e.Inode)
 				}
 			} else if n.Parent > 0 {
 				n.Parent = trash
@@ -2149,7 +2256,7 @@ func (m *dbMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, skip
 		defer func() { m.of.InvalidateChunk(e.Inode, invalidateAttrOnly) }()
 
 		var updateParent bool
-		if !parent.IsTrash() && time.Duration(now-pn.getMtime()) >= m.conf.SkipDirMtime {
+		if updateParent = m.shouldUpdateParent(parent, !parent.IsTrash() && time.Duration(now-pn.getMtime()) >= m.conf.SkipDirMtime); updateParent {
 			pn.setMtime(now)
 			pn.setCtime(now)
 			updateParent = true
@@ -2176,14 +2283,14 @@ func (m *dbMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, skip
 			switch e.Type {
 			case TypeFile:
 				if opened {
-					if err = mustInsert(s, sustained{Sid: m.sid, Inode: e.Inode}); err != nil {
+					if err = mustInsert(s, sustained{Sid: m.sessionID(), Inode: e.Inode}); err != nil {
 						return err
 					}
 					if _, err := s.Cols("nlink", "ctime", "ctimensec").Update(&n, &node{Inode: e.Inode}); err != nil {
 						return err
 					}
 				} else {
-					if err = mustInsert(s, delfile{e.Inode, n.Length, time.Now().Unix()}); err != nil {
+					if err = mustInsert(s, delfile{e.Inode, n.Length, m.now().Unix()}); err != nil {
 						return err
 					}
 					if _, err := s.Delete(&node{Inode: e.Inode}); err != nil {
@@ -2202,8 +2309,10 @@ func (m *dbMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, skip
 				}
 				newSpace, newInode = -align4K(0), -1
 			}
-			if _, err := s.Delete(&xattr{Inode: e.Inode}); err != nil {
-				return err
+			if !opened { // an open file keeps its xattrs until doDeleteSustainedInode
+				if _, err := s.Delete(&xattr{Inode: e.Inode}); err != nil {
+					return err
+				}
 			}
 		}
 		if updateParent {
@@ -2273,7 +2382,7 @@ func (m *dbMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, attr
 		if st := m.Access(ctx, parent, MODE_MASK_W|MODE_MASK_X, &pattr); st != 0 {
 			return st
 		}
-		if pn.Flags&FlagImmutable != 0 || pn.Flags&FlagAppend != 0 {
+		if !ignoreAttrFlags(ctx) && (pn.Flags&FlagImmutable != 0 || pn.Flags&FlagAppend != 0) {
 			return syscall.EPERM
 		}
 		e, ok, err := m.getEdge(ctx, s, parent, name)
@@ -2307,7 +2416,7 @@ func (m *dbMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, attr
 		if (n.Flags & FlagSkipTrash) != 0 {
 			trash = 0
 		}
-		now := time.Now().UnixNano()
+		now := m.now().UnixNano()
 		if ok {
 			if ctx.Uid() != 0 && pn.Mode&01000 != 0 && ctx.Uid() != pn.Uid && ctx.Uid() != n.Uid {
 				return syscall.EACCES
@@ -2413,6 +2522,7 @@ func (m *dbMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 	err := m.txn(func(s *xorm.Session) error {
 		opened = false
 		dino = 0
+		*tInode, *tAttr = 0, Attr{}
 		newSpace, newInode = 0, 0
 		trash = requestedTrash
 		var spn = node{Inode: parentSrc}
@@ -2489,7 +2599,7 @@ func (m *dbMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 		}
 		var supdate, dupdate bool
 		var srcnlink, dstnlink int32
-		now := time.Now().UnixNano()
+		now := m.now().UnixNano()
 		dn = node{Inode: de.Inode}
 		if ok {
 			if flags&RenameNoReplace != 0 {
@@ -2510,6 +2620,11 @@ func (m *dbMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 			if (dn.Flags & FlagSkipTrash) != 0 {
 				trash = 0
 			}
+			if !exchange && trash > 0 && dn.Nlink > 1 {
+				if o, e := s.Get(&edge{Parent: trash, Name: []byte(m.trashEntry(parentDst, dino, string(de.Name))), Inode: dino, Type: de.Type}); e == nil && o {
+					trash = 0
+				}
+			}
 			dn.setCtime(now)
 			if exchange {
 				if parentSrc != parentDst {
@@ -2525,6 +2640,11 @@ func (m *dbMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 					}
 				}
 			} else if de.Inode == se.Inode {
+				if inode != nil {
+					*inode = se.Inode
+				}
+				m.parseAttr(&sn, attr)
+				*tInode = dino
 				return nil
 			} else if ctx.Uid() != 0 && spn.Mode&01000 != 0 && ctx.Uid() != spn.Uid && ctx.Uid() != sn.Uid {
 				return syscall.EACCES
@@ -2550,8 +2670,8 @@ func (m *dbMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 			} else {
 				if trash == 0 {
 					dn.Nlink--
-					if de.Type == TypeFile && dn.Nlink == 0 && m.sid > 0 {
-						opened = m.of.IsOpen(dn.Inode)
+					if de.Type == TypeFile && dn.Nlink == 0 && m.sessionID() > 0 {
+						opened = m.isOpen(dn.Inode)
 					}
 				} else if dn.Parent > 0 {
 					dn.Parent = trash
@@ -2582,12 +2702,12 @@ func (m *dbMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 				sn.Parent = parentDst
 			}
 		}
-		if supdate || time.Duration(now-spn.getMtime()) >= m.conf.SkipDirMtime {
+		if supdate = m.shouldUpdateParent(parentSrc, supdate || time.Duration(now-spn.getMtime()) >= m.conf.SkipDirMtime); supdate {
 			spn.setMtime(now)
 			spn.setCtime(now)
 			supdate = true
 		}
-		if dupdate || time.Duration(now-dpn.getMtime()) >= m.conf.SkipDirMtime {
+		if dupdate = m.shouldUpdateParent(parentDst, dupdate || time.Duration(now-dpn.getMtime()) >= m.conf.SkipDirMtime); dupdate {
 			dpn.setMtime(now)
 			dpn.setCtime(now)
 			dupdate = true
@@ -2639,11 +2759,11 @@ func (m *dbMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 							if _, err := s.Cols("nlink", "ctime", "ctimensec").Update(&dn, &node{Inode: dino}); err != nil {
 								return err
 							}
-							if err = mustInsert(s, sustained{Sid: m.sid, Inode: dino}); err != nil {
+							if err = mustInsert(s, sustained{Sid: m.sessionID(), Inode: dino}); err != nil {
 								return err
 							}
 						} else {
-							if err = mustInsert(s, delfile{dino, dn.Length, time.Now().Unix()}); err != nil {
+							if err = mustInsert(s, delfile{dino, dn.Length, m.now().Unix()}); err != nil {
 								return err
 							}
 							if _, err := s.Delete(&node{Inode: dino}); err != nil {
@@ -2662,8 +2782,10 @@ func (m *dbMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 						}
 						newSpace, newInode = -align4K(0), -1
 					}
-					if _, err := s.Delete(&xattr{Inode: dino}); err != nil {
-						return err
+					if !opened {
+						if _, err := s.Delete(&xattr{Inode: dino}); err != nil {
+							return err
+						}
 					}
 				}
 				if err := deleteEdge(s, &de); err != nil {
@@ -2684,7 +2806,10 @@ func (m *dbMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 			return err
 		}
 
-		if parentDst != parentSrc && !parentSrc.IsTrash() && supdate {
+		supdate = parentSrc != parentDst && !parentSrc.IsTrash() && supdate
+		// dupdate is cleared if the destination parent is updated first.
+		updateDstParent := dupdate
+		if supdate {
 			if dupdate && dpn.Inode < spn.Inode {
 				if _n, err := s.SetExpr("nlink", fmt.Sprintf("nlink + (%d)", dstnlink)).Cols("nlink", "mtime", "ctime", "mtimensec", "ctimensec").Update(&dpn, &node{Inode: parentDst}); err != nil || _n == 0 {
 					if err == nil {
@@ -2732,7 +2857,7 @@ func (m *dbMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 				}
 			}
 		}
-		m.genLog(ctx, s, now, "MOVE(%d,%s,%d,%s,%d,%d,%d,%t):%d", parentSrc, logEncode2(nameSrc), parentDst, logEncode2(nameDst), flags, dino, trash, opened, se.Inode)
+		m.genLog(ctx, s, now, "MOVE(%d,%s,%d,%s,%d,%d,%d,%t,%t,%t):%d", parentSrc, logEncode2(nameSrc), parentDst, logEncode2(nameDst), flags, dino, trash, opened, supdate, updateDstParent, se.Inode)
 		return err
 	}, parentLocks...)
 	if err == nil && !exchange && dino > 0 {
@@ -2802,18 +2927,29 @@ func (m *dbMeta) doLink(ctx Context, inode, parent Ino, name string, attr *Attr)
 		}
 
 		var updateParent bool
-		now := time.Now().UnixNano()
-		if time.Duration(now-pn.getMtime()) >= m.conf.SkipDirMtime {
+		now := m.now().UnixNano()
+		if updateParent = m.shouldUpdateParent(parent, time.Duration(now-pn.getMtime()) >= m.conf.SkipDirMtime); updateParent {
 			pn.setMtime(now)
 			pn.setCtime(now)
 			updateParent = true
 		}
-		n.Parent = 0
+		// an open inode with no links left (O_TMPFILE) becomes a plain single-parent file
+		unlinked := n.Nlink == 0
+		if unlinked {
+			n.Parent = parent
+		} else {
+			n.Parent = 0
+		}
 		n.Nlink++
 		n.setCtime(now)
 
 		if err = mustInsert(s, &edge{Parent: parent, Name: []byte(name), Inode: inode, Type: n.Type}); err != nil {
 			return err
+		}
+		if unlinked {
+			if _, err = s.Delete(&sustained{Sid: m.sessionID(), Inode: inode}); err != nil {
+				return err
+			}
 		}
 		if _, err := s.Cols("nlink", "ctime", "ctimensec", "parent").Update(&n, node{Inode: inode}); err != nil {
 			return err
@@ -2890,6 +3026,7 @@ func (m *dbMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, delta 
 		length uint64
 	}
 	delNodes := make(map[Ino]*dNode)
+	skipFlags := ignoreAttrFlags(ctx)
 
 	batchSize := m.getTxnBatchNum()
 	for len(entries) > 0 {
@@ -2933,10 +3070,10 @@ func (m *dbMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, delta 
 			if st := m.Access(ctx, parent, MODE_MASK_W|MODE_MASK_X, &pattr); st != 0 {
 				return st
 			}
-			if (pn.Flags&FlagAppend != 0) || (pn.Flags&FlagImmutable) != 0 {
+			if !skipFlags && ((pn.Flags&FlagAppend != 0) || (pn.Flags&FlagImmutable) != 0) {
 				return syscall.EPERM
 			}
-			now := time.Now().UnixNano()
+			now := m.now().UnixNano()
 			entryInfos := make([]*entryInfo, 0, len(batch))
 			names := make([]interface{}, 0, len(batch))
 			for _, entry := range batch {
@@ -2993,7 +3130,7 @@ func (m *dbMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, delta 
 					if ctx.Uid() != 0 && pn.Mode&01000 != 0 && ctx.Uid() != pn.Uid && ctx.Uid() != n.Uid {
 						return syscall.EACCES
 					}
-					if (n.Flags&FlagAppend) != 0 || (n.Flags&FlagImmutable) != 0 {
+					if !skipFlags && ((n.Flags&FlagAppend) != 0 || (n.Flags&FlagImmutable) != 0) {
 						return syscall.EPERM
 					}
 					if (n.Flags & FlagSkipTrash) != 0 {
@@ -3029,21 +3166,21 @@ func (m *dbMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, delta 
 			for _, info := range entryInfos {
 				if info.n != nil && info.trash == 0 && info.n.Nlink == 0 && info.n.Type == TypeFile {
 					opened := false
-					if m.sid > 0 {
-						opened = m.of.IsOpen(info.n.Inode)
+					if m.sessionID() > 0 {
+						opened = m.isOpen(info.n.Inode)
 					}
 					batchDelNodes[info.n.Inode] = &dNode{opened, info.n.Length}
 				}
 			}
 
 			var updateParent bool
-			if !parent.IsTrash() && time.Duration(now-pn.getMtime()) >= m.conf.SkipDirMtime {
+			if updateParent = m.shouldUpdateParent(parent, !parent.IsTrash() && time.Duration(now-pn.getMtime()) >= m.conf.SkipDirMtime); updateParent {
 				pn.setMtime(now)
 				pn.setCtime(now)
 				updateParent = true
 			}
 
-			nowUnix := time.Now().Unix()
+			nowUnix := m.now().Unix()
 			visited := make(map[Ino]bool)
 			visited[0] = true // skip dummyNode
 
@@ -3076,11 +3213,13 @@ func (m *dbMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, delta 
 					} else {
 						// last link removed: prepare to delete inode and related rows
 						var entrySpace int64
+						dnode := batchDelNodes[info.n.Inode]
+						opened := dnode != nil && dnode.opened
 						switch info.n.Type {
 						case TypeFile:
 							entrySpace = align4K(info.n.Length)
-							if dnode, ok := batchDelNodes[info.n.Inode]; ok && dnode.opened {
-								sustainedIns = append(sustainedIns, &sustained{Sid: m.sid, Inode: info.e.Inode})
+							if opened {
+								sustainedIns = append(sustainedIns, &sustained{Sid: m.sessionID(), Inode: info.e.Inode})
 								if _, err := s.Cols("nlink", "ctime", "ctimensec").Update(info.n, &node{Inode: info.n.Inode}); err != nil {
 									return err
 								}
@@ -3116,7 +3255,9 @@ func (m *dbMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, delta 
 								})
 							}
 						}
-						xattrsDel = append(xattrsDel, info.e.Inode)
+						if !opened {
+							xattrsDel = append(xattrsDel, info.e.Inode)
+						}
 					}
 					invalidatedInodes[info.e.Inode] = struct{}{}
 				}
@@ -3264,7 +3405,7 @@ func (m *dbMeta) doCleanStaleSession(sid uint64) error {
 		fail = true
 	} else {
 		for _, su := range sus {
-			if err = m.doDeleteSustainedInode(sid, su.Inode); err != nil {
+			if err = m.doDeleteSustainedInode(Background(), sid, su.Inode); err != nil {
 				logger.Warnf("Delete sustained inode %d of sid %d: %s", su.Inode, sid, err)
 				fail = true
 			}
@@ -3382,7 +3523,7 @@ func (m *dbMeta) doScanSustainedInodes(ctx Context, fn func(uid, gid uint32, len
 	})
 }
 
-func (m *dbMeta) doDeleteSustainedInode(sid uint64, inode Ino) error {
+func (m *dbMeta) doDeleteSustainedInode(ctx Context, sid uint64, inode Ino) error {
 	var n = node{Inode: inode}
 	var newSpace int64
 	err := m.txn(func(s *xorm.Session) error {
@@ -3395,24 +3536,35 @@ func (m *dbMeta) doDeleteSustainedInode(sid uint64, inode Ino) error {
 		if !ok {
 			return nil
 		}
+		// linked again since the unlink (O_TMPFILE and linkat): keep the node, drop the hold
+		if n.Nlink > 0 && sid > 0 {
+			held, err := s.Delete(&sustained{Sid: sid, Inode: inode})
+			if err == nil && held > 0 {
+				m.genLog(Background(), s, m.now().UnixNano(), "DELSUSTAINED(%d,%d)", sid, inode)
+			}
+			return err
+		}
 		newSpace = -align4K(n.Length)
-		if err = mustInsert(s, &delfile{inode, n.Length, time.Now().Unix()}); err != nil {
+		if err = mustInsert(s, &delfile{inode, n.Length, m.now().Unix()}); err != nil {
 			return err
 		}
 		_, err = s.Delete(&sustained{Sid: sid, Inode: inode})
 		if err != nil {
 			return err
 		}
+		if _, err = s.Delete(&xattr{Inode: inode}); err != nil {
+			return err
+		}
 		_, err = s.Delete(&node{Inode: inode})
 		if err == nil {
-			m.genLog(Background(), s, time.Now().UnixNano(), "DELSUSTAINED(%d,%d)", sid, inode)
+			m.genLog(Background(), s, m.now().UnixNano(), "DELSUSTAINED(%d,%d)", sid, inode)
 		}
 		return err
 	}, inode)
 	if err == nil && newSpace < 0 {
 		m.updateStats(newSpace, -1)
 		m.tryDeleteFileData(inode, n.Length, false)
-		m.updateUserGroupStat(Background(), n.Uid, n.Gid, newSpace, -1)
+		m.updateUserGroupStat(ctx, n.Uid, n.Gid, newSpace, -1)
 	}
 	return err
 }
@@ -3466,10 +3618,10 @@ func (m *dbMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice 
 			delta.space = align4K(newleng) - align4K(nodeAttr.Length)
 			nodeAttr.Length = newleng
 		}
-		if err := m.checkQuota(ctx, delta.space, 0, nodeAttr.Uid, nodeAttr.Gid, m.getParents(s, inode, nodeAttr.Parent)...); err != 0 {
+		if err := m.checkQuota(ctx, delta.space, 0, nodeAttr.Uid, nodeAttr.Gid, m.getParents(s, inode, nodeAttr.Parent, nodeAttr.Nlink)...); err != 0 {
 			return err
 		}
-		now := time.Now().UnixNano()
+		now := m.now().UnixNano()
 		nodeAttr.setMtime(mtime.UnixNano())
 		nodeAttr.setCtime(now)
 		m.parseAttr(&nodeAttr, attr)
@@ -3539,10 +3691,10 @@ func (m *dbMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, off
 			newSpace = align4K(newleng) - align4K(nout.Length)
 			nout.Length = newleng
 		}
-		if err := m.checkQuota(ctx, newSpace, 0, nout.Uid, nout.Gid, m.getParents(s, fout, nout.Parent)...); err != 0 {
+		if err := m.checkQuota(ctx, newSpace, 0, nout.Uid, nout.Gid, m.getParents(s, fout, nout.Parent, nout.Nlink)...); err != 0 {
 			return err
 		}
-		now := time.Now().UnixNano()
+		now := m.now().UnixNano()
 		nout.setMtime(now)
 		nout.setCtime(now)
 		if outLength != nil {
@@ -3625,13 +3777,16 @@ func (m *dbMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, off
 		return nil
 	}, fout)
 	if err == nil {
-		m.updateParentStat(ctx, fout, nout.Parent, newLength, newSpace)
+		m.updateParentStat(ctx, fout, nout.Parent, nout.Nlink, newLength, newSpace)
 		m.updateUserGroupStat(ctx, nout.Uid, nout.Gid, newSpace, 0)
 	}
 	return errno(err)
 }
 
-func (m *dbMeta) getParents(s *xorm.Session, inode, parent Ino) []Ino {
+func (m *dbMeta) getParents(s *xorm.Session, inode, parent Ino, nlink uint32) []Ino {
+	if nlink == 0 { // an open file without links belongs to no directory
+		return nil
+	}
 	if parent > 0 {
 		return []Ino{parent}
 	}
@@ -3711,6 +3866,27 @@ func (m *dbMeta) doUpdateDirStat(ctx Context, batch map[Ino]dirStat) error {
 	return nil
 }
 
+func (m *dbMeta) upsertDirStat(s *xorm.Session, ino Ino, stat *dirStat) error {
+	var err error
+	driver := m.Name()
+	if driver == "sqlite3" || driver == "postgres" {
+		_, err = s.Exec(m.sqlConv(`
+			 INSERT INTO dir_stats (inode, data_length, used_space, used_inodes)
+			 VALUES (?, ?, ?, ?)
+			 ON CONFLICT (inode)
+			 DO UPDATE SET data_length=?, used_space=?, used_inodes=?`),
+			ino, stat.length, stat.space, stat.inodes, stat.length, stat.space, stat.inodes)
+	} else {
+		_, err = s.Exec(m.sqlConv(`
+			 INSERT INTO dir_stats (inode, data_length, used_space, used_inodes)
+			 VALUES (?, ?, ?, ?)
+			 ON DUPLICATE KEY UPDATE
+			 data_length=?, used_space=?, used_inodes=?`),
+			ino, stat.length, stat.space, stat.inodes, stat.length, stat.space, stat.inodes)
+	}
+	return err
+}
+
 func (m *dbMeta) doSyncDirStat(ctx Context, ino Ino) (*dirStat, syscall.Errno) {
 	if m.conf.ReadOnly {
 		return nil, syscall.EROFS
@@ -3727,11 +3903,8 @@ func (m *dbMeta) doSyncDirStat(ctx Context, ino Ino) (*dirStat, syscall.Errno) {
 		if !exist {
 			return syscall.ENOENT
 		}
-		record := &dirStats{ino, stat.length, stat.space, stat.inodes}
-		_, err = s.Insert(record)
-		if err != nil && isDuplicateEntryErr(err) {
-			_, err = s.Cols("data_length", "used_space", "used_inodes").Update(record, &dirStats{Inode: ino})
-		}
+		// upsert: a failed insert aborts the whole transaction on PostgreSQL
+		err = m.upsertDirStat(s, ino, stat)
 		if err == nil {
 			m.genLog(ctx, s, time.Now().UnixNano(), "DIRSTAT(%d,%d,%d,%d)", ino, stat.length, stat.space, stat.inodes)
 		}
@@ -4256,7 +4429,7 @@ func (m *dbMeta) scanPendingFiles(ctx Context, scan pendingFileScan) error {
 	return nil
 }
 
-func (m *dbMeta) doRepair(ctx Context, inode Ino, attr *Attr) syscall.Errno {
+func (m *dbMeta) doRepair(ctx Context, inode Ino, attr *Attr, trustNlink bool) syscall.Errno {
 	n := &node{
 		Inode:  inode,
 		Type:   attr.Typ,
@@ -4271,14 +4444,16 @@ func (m *dbMeta) doRepair(ctx Context, inode Ino, attr *Attr) syscall.Errno {
 	n.setMtime(attr.Mtime*1e9 + int64(attr.Mtimensec))
 	n.setCtime(attr.Ctime*1e9 + int64(attr.Ctimensec))
 	return errno(m.txn(func(s *xorm.Session) error {
-		n.Nlink = 2
-		var rows []edge
-		if err := s.Find(&rows, &edge{Parent: inode}); err != nil {
-			return err
-		}
-		for _, row := range rows {
-			if row.Type == TypeDirectory {
-				n.Nlink++
+		if !trustNlink {
+			n.Nlink = 2
+			var rows []edge
+			if err := s.Find(&rows, &edge{Parent: inode}); err != nil {
+				return err
+			}
+			for _, row := range rows {
+				if row.Type == TypeDirectory {
+					n.Nlink++
+				}
 			}
 		}
 		ok, err := s.ForUpdate().Get(&node{Inode: inode})
@@ -4291,13 +4466,17 @@ func (m *dbMeta) doRepair(ctx Context, inode Ino, attr *Attr) syscall.Errno {
 					"atime", "mtime", "ctime",
 					"atimensec", "mtimensec", "ctimensec",
 				}
+				if m.replay.Load() != nil {
+					n.AccessACLId = attr.AccessACL
+					updateColumns = append(updateColumns, "access_acl_id")
+				}
 				_, err = s.Cols(updateColumns...).Update(n, &node{Inode: inode})
 			} else {
 				err = mustInsert(s, n)
 			}
 		}
 		if err == nil {
-			m.genLog(ctx, s, time.Now().UnixNano(), "REPAIRDIR(%d)", inode)
+			m.genLog(ctx, s, time.Now().UnixNano(), "REPAIRDIR(%d,%s)", inode, attr.logFields())
 		}
 		return err
 	}, inode))
@@ -4483,7 +4662,7 @@ func (m *dbMeta) doSetQuota(ctx Context, qtype uint32, key uint64, quota *Quota)
 				e = mustInsert(s, origin)
 			}
 			if e == nil {
-				m.genLog(ctx, s, time.Now().UnixNano(), "SETQUOTA(%d,%d,%d,%d)", qtype, key, origin.MaxSpace, origin.MaxInodes)
+				m.genLog(ctx, s, time.Now().UnixNano(), "SETQUOTA(%d,%d,%d,%d,%d,%d)", qtype, key, quota.MaxSpace, quota.MaxInodes, quota.UsedSpace, quota.UsedInodes)
 			}
 			return e
 		} else if qtype == UserQuotaType || qtype == GroupQuotaType {
@@ -4500,7 +4679,7 @@ func (m *dbMeta) doSetQuota(ctx Context, qtype uint32, key uint64, quota *Quota)
 				e = mustInsert(s, origin)
 			}
 			if e == nil {
-				m.genLog(ctx, s, time.Now().UnixNano(), "SETQUOTA(%d,%d,%d,%d)", qtype, key, origin.MaxSpace, origin.MaxInodes)
+				m.genLog(ctx, s, time.Now().UnixNano(), "SETQUOTA(%d,%d,%d,%d,%d,%d)", qtype, key, quota.MaxSpace, quota.MaxInodes, quota.UsedSpace, quota.UsedInodes)
 			}
 			return e
 		} else {
@@ -5162,7 +5341,7 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 		}
 
 		dm := DumpedMeta{
-			Setting:     *m.getFormat(),
+			Setting:     m.GetFormat(),
 			Counters:    counters,
 			Sustained:   sessions,
 			DelFiles:    dels,
@@ -5171,10 +5350,15 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 			UserQuotas:  userQuotas,
 			GroupQuotas: groupQuotas,
 		}
-		if root != RootInode {
-			dm.UserQuotas = nil
-			dm.GroupQuotas = nil
-		}
+		scopeSubdirDump(&dm, root, func(inode Ino) (Ino, error) {
+			n := node{Inode: inode}
+			if ok, err := s.Get(&n); err != nil {
+				return 0, err
+			} else if !ok {
+				return 0, syscall.ENOENT
+			}
+			return n.Parent, nil
+		})
 		if !keepSecret && dm.Setting.SecretKey != "" {
 			dm.Setting.SecretKey = "removed"
 			logger.Warnf("Secret key is removed for the sake of safety")
@@ -5487,7 +5671,7 @@ func (m *dbMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name string, 
 		}
 		n.Inode = ino
 		n.Parent = parent
-		now := time.Now()
+		now := m.now()
 
 		m.parseAttr(&n, attr)
 		if eno := m.Access(ctx, srcIno, MODE_MASK_R, attr); eno != 0 {
@@ -5514,16 +5698,16 @@ func (m *dbMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name string, 
 				return err
 			}
 			if n.Type != TypeDirectory {
-				now := time.Now().UnixNano()
-				pn.setMtime(now)
-				pn.setCtime(now)
+				ns := now.UnixNano()
+				pn.setMtime(ns)
+				pn.setCtime(ns)
 				if _, err = s.Cols("nlink", "mtime", "ctime", "mtimensec", "ctimensec").Update(&pn, &node{Inode: parent}); err != nil {
 					return err
 				}
 			}
 		}
 		if top && n.Type == TypeDirectory {
-			err = mustInsert(s, &n, &detachedNode{Inode: ino, Added: time.Now().Unix()})
+			err = mustInsert(s, &n, &detachedNode{Inode: ino, Added: now.Unix()})
 		} else {
 			err = mustInsert(s, &n, &edge{Parent: parent, Name: []byte(name), Inode: ino, Type: n.Type})
 			if isDuplicateEntryErr(err) {
@@ -5548,14 +5732,9 @@ func (m *dbMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name string, 
 		}
 		switch n.Type {
 		case TypeDirectory:
-			var st = dirStats{Inode: srcIno}
-			if exist, err := s.Get(&st); err != nil {
+			// the cloned entries are counted as they are cloned
+			if err := mustInsert(s, &dirStats{Inode: ino}); err != nil {
 				return err
-			} else if exist {
-				st.Inode = ino
-				if err := mustInsert(s, &st); err != nil {
-					return err
-				}
 			}
 		case TypeFile:
 			// copy chunks
@@ -5595,10 +5774,9 @@ func (m *dbMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name string, 
 			if err := mustInsert(s, &sym); err != nil {
 				return err
 			}
-			m.genLog(ctx, s, now.UnixNano(), "CLONE(%d,%d,%s,%d,%d,%d,%t):%d", srcIno, parent, logEncode2(name), ino, cmode, cumask, top, ino)
-			return nil
 		}
-		m.genLog(ctx, s, now.UnixNano(), "CLONE(%d,%d,%s,%d,%d,%d,%t):%d", srcIno, parent, logEncode2(name), ino, cmode, cumask, top, ino)
+		m.parseAttr(&n, attr)
+		m.genLog(ctx, s, now.UnixNano(), "CLONE(%d,%d,%s,%d,%d,%d,%t,%d,%s):%d", srcIno, parent, logEncode2(name), ino, cmode, cumask, top, ctx.Uid(), logGids(ctx), ino)
 		return nil
 	}, srcIno))
 }
@@ -5634,7 +5812,7 @@ func (m *dbMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 	}
 
 	err := m.txn(func(s *xorm.Session) error {
-		nowNano := time.Now().UnixNano()
+		nowNano := m.now().UnixNano()
 		*result = batchCloneResult{deltas: make(ugQuotaDeltas)}
 
 		if _, err := m.validateCloneTarget(ctx, s, dstParent); err != nil {
@@ -5716,10 +5894,10 @@ func (m *dbMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 			})
 		}
 
-		if err := mustInsert(s, nodesIns...); err != nil {
+		if err := m.mustInsertBatch(s, nodesIns); err != nil {
 			return err
 		}
-		if err := mustInsert(s, edgesIns...); err != nil {
+		if err := m.mustInsertBatch(s, edgesIns); err != nil {
 			if isDuplicateEntryErr(err) {
 				return syscall.EEXIST
 			}
@@ -5749,7 +5927,7 @@ func (m *dbMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 					}
 				}
 			}
-			if err := mustInsert(s, chunksIns...); err != nil {
+			if err := m.mustInsertBatch(s, chunksIns); err != nil {
 				return err
 			}
 		}
@@ -5771,7 +5949,7 @@ func (m *dbMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 					return syscall.ENOENT
 				}
 			}
-			if err := mustInsert(s, symlinksIns...); err != nil {
+			if err := m.mustInsertBatch(s, symlinksIns); err != nil {
 				return err
 			}
 		}
@@ -5791,7 +5969,7 @@ func (m *dbMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 					xattrsIns = append(xattrsIns, &xattr{Inode: cloneInfos[i].dstIno, Name: x.Name, Value: x.Value})
 				}
 			}
-			if err := mustInsert(s, xattrsIns...); err != nil {
+			if err := m.mustInsertBatch(s, xattrsIns); err != nil {
 				return err
 			}
 		}
@@ -5844,7 +6022,9 @@ func (m *dbMeta) doCleanupDetachedNode(ctx Context, ino Ino) syscall.Errno {
 		return errno(err)
 	}
 	rmConcurrent := make(chan int, backgroundDeleteThreads)
-	if eno := m.emptyDir(ctx, ino, true, nil, rmConcurrent); eno != 0 {
+	rmCtx := WrapWithCancel(ctx, ctx.Pid(), ctx.Uid(), ctx.Gids()) // emptyDir cancels it on failure
+	defer rmCtx.Cancel()
+	if eno := m.emptyDir(withIgnoredAttrFlags(rmCtx), ino, true, nil, rmConcurrent); eno != 0 {
 		return eno
 	}
 	m.updateStats(-align4K(0), -1)
@@ -5887,7 +6067,7 @@ func (m *dbMeta) doAttachDirNode(ctx Context, parent Ino, inode Ino, name string
 			return syscall.EPERM
 		}
 		n.Nlink++
-		now := time.Now().UnixNano()
+		now := m.now().UnixNano()
 		n.setMtime(now)
 		n.setCtime(now)
 		if _, err = s.Cols("nlink", "mtime", "ctime", "mtimensec", "ctimensec").Update(&n, &node{Inode: parent}); err != nil {
@@ -5932,6 +6112,16 @@ func (m *dbMeta) doTouchAtime(ctx Context, inode Ino, attr *Attr, now time.Time)
 		return err
 	}, inode)
 	return updated, err
+}
+
+func (m *dbMeta) doInsertACL(ctx Context, rule *aclAPI.Rule) (uint32, error) {
+	var id uint32
+	err := m.txn(func(s *xorm.Session) error {
+		var err error
+		id, err = m.insertACL(s, rule)
+		return err
+	})
+	return id, err
 }
 
 func (m *dbMeta) insertACL(s *xorm.Session, rule *aclAPI.Rule) (uint32, error) {
@@ -6015,40 +6205,11 @@ func (m *dbMeta) doSetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rul
 		}
 
 		oriACL, oriMode := getAttrACLId(attr, aclType), attr.Mode
-
-		// https://github.com/torvalds/linux/blob/480e035fc4c714fb5536e64ab9db04fedc89e910/fs/fuse/acl.c#L143-L151
-		// TODO: check linux capabilities
-		if ctx.Uid() != 0 && !inGroup(ctx, attr.Gid) {
-			// clear sgid
-			attr.Mode &= 05777
+		if err := m.mergeFacl(ctx, attr, aclType, rule, func(r *aclAPI.Rule) (uint32, error) {
+			return m.insertACL(s, r)
+		}); err != nil {
+			return err
 		}
-
-		if rule.IsEmpty() {
-			// remove acl
-			setAttrACLId(attr, aclType, aclAPI.None)
-		} else if rule.IsMinimal() && aclType == aclAPI.TypeAccess {
-			// remove acl
-			setAttrACLId(attr, aclType, aclAPI.None)
-			// set mode
-			attr.Mode &= 07000
-			attr.Mode |= ((rule.Owner & 7) << 6) | ((rule.Group & 7) << 3) | (rule.Other & 7)
-		} else {
-			// set acl
-			rule.InheritPerms(attr.Mode)
-			aclId, err := m.insertACL(s, rule)
-			if err != nil {
-				return err
-			}
-			setAttrACLId(attr, aclType, aclId)
-
-			// set mode
-			if aclType == aclAPI.TypeAccess {
-				attr.Mode &= 07000
-				attr.Mode |= ((rule.Owner & 7) << 6) | ((rule.Mask & 7) << 3) | (rule.Other & 7)
-			}
-		}
-
-		// update attr
 		var updateCols []string
 		if oriACL != getAttrACLId(attr, aclType) {
 			updateCols = append(updateCols, getACLIdColName(aclType))
@@ -6061,10 +6222,11 @@ func (m *dbMeta) doSetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rul
 
 			var dirtyNode node
 			m.parseNode(attr, &dirtyNode)
-			dirtyNode.setCtime(time.Now().UnixNano())
+			now := m.now().UnixNano()
+			dirtyNode.setCtime(now)
 			_, err := s.Cols(updateCols...).Update(&dirtyNode, &node{Inode: ino})
 			if err == nil {
-				m.genLog(ctx, s, time.Now().UnixNano(), "SETFACL(%d,%d,%s)", ino, aclType, logEncode(rule.Encode()))
+				m.genLog(ctx, s, now, "SETFACL(%d,%d,%s,%d)", ino, aclType, logEncode(rule.Encode()), attr.Mode)
 			}
 			return err
 		}
@@ -6074,6 +6236,12 @@ func (m *dbMeta) doSetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rul
 }
 
 func (m *dbMeta) doGetFacl(ctx Context, ino Ino, aclType uint8, aclId uint32, rule *aclAPI.Rule) syscall.Errno {
+	if aclId != aclAPI.None {
+		if cRule := m.aclCache.Get(aclId); cRule != nil {
+			*rule = *cRule
+			return 0
+		}
+	}
 	return errno(m.roTxn(ctx, func(s *xorm.Session) error {
 		if aclId == aclAPI.None {
 			attr := &Attr{}
@@ -6132,7 +6300,7 @@ func (m *dbMeta) loadDumpedACLs(ctx Context) error {
 
 func (m *dbMeta) doStoreToken(ctx Context, token []byte) (id uint32, st syscall.Errno) {
 	err := m.txn(func(s *xorm.Session) error {
-		t := &delegationToken{Token: token}
+		t := &delegationToken{Id: m.tokenID(), Token: token}
 		_, err := s.Insert(t)
 		if err != nil {
 			return err
