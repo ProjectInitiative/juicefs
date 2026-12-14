@@ -134,12 +134,13 @@ type Manager struct {
 	src      ServerSource // nil => consumer-only even if NoSharing is false
 	uuid     string
 
-	mu       sync.Mutex
-	members  map[string][]Member // group -> live members (self included)
-	addr     string              // advertised listener addr ("" when NoSharing)
-	addrs    []string            // all advertised endpoints (multi-rail; addr is element 0)
-	rdmaAddr string              // advertised RDMA addr ("" when disabled)
-	kick     chan struct{}
+	mu        sync.Mutex
+	members   map[string][]Member // group -> live members (self included)
+	addr      string              // advertised listener addr ("" when NoSharing)
+	addrs     []string            // all advertised endpoints (multi-rail; addr is element 0)
+	rdmaAddr  string              // advertised RDMA addr ("" when disabled)
+	rdmaAddrs []string            // all advertised RDMA endpoints (multi-rail)
+	kick      chan struct{}
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -230,8 +231,27 @@ func (m *Manager) Start(ctx context.Context) error {
 				m.cancel()
 				return fmt.Errorf("rdma listen on %v: %w", m.cfg.RdmaNics, rerr)
 			}
+			rdmaAdv := rt.Addr()
+			if m.cfg.RdmaAdvertise == "auto-c7" || (m.cfg.RdmaAdvertise == "" && m.cfg.AdvertiseAddr == "auto-c7") {
+				if derived, derr := autoC7Advertise(rt.Addr()); derr == nil {
+					rdmaAdv = derived
+				} else {
+					logger.Warnf("gcache rdma auto-c7 advertise failed (%v), using %s", derr, rt.Addr())
+				}
+			}
+			var rdmaAddrs []string
+			for _, a := range strings.FieldsFunc(rdmaAdv, func(r rune) bool { return r == ',' || r == ';' }) {
+				if a = strings.TrimSpace(a); a != "" {
+					rdmaAddrs = append(rdmaAddrs, a)
+				}
+			}
 			m.mu.Lock()
-			m.rdmaAddr = rt.Addr()
+			m.rdmaAddrs = rdmaAddrs
+			if len(rdmaAddrs) > 0 {
+				m.rdmaAddr = rdmaAddrs[0]
+			} else {
+				m.rdmaAddr = rdmaAdv
+			}
 			m.mu.Unlock()
 			m.wg.Add(1)
 			go func() {
@@ -399,8 +419,13 @@ func (m *Manager) beat(ctx context.Context) {
 	}
 	addr := m.Addr()
 	self := m.self(addr)
-	if m.rdmaAddr != "" {
-		self.RdmaAddr = m.rdmaAddr
+	m.mu.Lock()
+	rdmaAddr := m.rdmaAddr
+	rdmaAddrs := append([]string(nil), m.rdmaAddrs...)
+	m.mu.Unlock()
+	if rdmaAddr != "" {
+		self.RdmaAddr = rdmaAddr
+		self.RdmaAddrs = rdmaAddrs
 	}
 	stale := m.cfg.Heartbeat * DefaultStaleMultiplier
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.Heartbeat)
