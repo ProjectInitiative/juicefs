@@ -138,6 +138,28 @@ static ssize_t rs_send(int fd, const void *buf, size_t len, int *err_out) {
 	}
 	return n;
 }
+
+static void rs_graceful_close(int fd) {
+	rshutdown(fd, SHUT_WR);
+	char buf[256];
+	for (int i = 0; i < 20; i++) {
+		struct pollfd pfd;
+		pfd.fd = fd;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		int n = rpoll(&pfd, 1, 25);
+		if (n <= 0) {
+			if (n < 0 && errno == EINTR) continue;
+			break;
+		}
+		ssize_t r = rrecv(fd, buf, sizeof(buf), 0);
+		if (r <= 0) {
+			if (r < 0 && errno == EINTR) continue;
+			break;
+		}
+	}
+	rclose(fd);
+}
 */
 import "C"
 
@@ -487,7 +509,7 @@ func (c *rsocketConn) Close() error {
 	}
 	c.closed = true
 	if c.fd >= 0 {
-		C.rclose(C.int(c.fd))
+		C.rs_graceful_close(C.int(c.fd))
 		c.fd = -1
 	}
 	return nil
