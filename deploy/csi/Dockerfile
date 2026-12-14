@@ -15,13 +15,13 @@
 #     -a 172.16.1.50:31872/gcache-juicefs:v1.5.0-ring.1-arm64
 #   docker manifest push 172.16.1.50:31872/gcache-juicefs:v1.5.0-ring.1
 FROM golang:1.25-bookworm AS build
-RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev make git && apt-get clean
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev make git librdmacm-dev && apt-get clean
 WORKDIR /src
 COPY . .
-RUN CGO_ENABLED=1 go build -o /out/juicefs .
+RUN CGO_ENABLED=1 go build -tags rdma -o /out/juicefs .
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends fuse3 ca-certificates curl bash postgresql-client && apt-get clean \
+RUN apt-get update && apt-get install -y --no-install-recommends fuse3 ca-certificates curl bash postgresql-client librdmacm1 rdma-core ibverbs-providers && apt-get clean \
   && echo user_allow_other >> /etc/fuse.conf \
   # The CSI mount command uses Bash ANSI-C quoting ($'...') in sh -c.
   && ln -sf /bin/bash /bin/sh

@@ -46,13 +46,26 @@ func (c *RingClient) dialFailover(ctx context.Context, m Member) (net.Conn, Tran
 	st := c.epState[m.Addr]
 	c.mu.Unlock()
 
-	if m.RdmaAddr != "" && !(st.rdmaDown && time.Since(st.downAt) < rdmaRetryInterval) {
-		conn, err := c.rdma.Dial(ctx, m.RdmaAddr)
-		if err == nil {
-			c.clearRdmaDown(m.Addr)
-			return conn, c.rdma, nil
+	if c.rdma != nil && (m.RdmaAddr != "" || len(m.RdmaAddrs) > 0) && !(st.rdmaDown && time.Since(st.downAt) < rdmaRetryInterval) {
+		rdmaAddrs := m.RdmaAddrs
+		if len(rdmaAddrs) == 0 {
+			rdmaAddrs = []string{m.RdmaAddr}
 		}
-		logger.Warnf("gcache rdma dial %s (%s) failed, falling back to tcp: %v", m.RdmaAddr, c.rdma.Name(), err)
+		var rerr error
+		for _, ra := range rdmaAddrs {
+			endpointCtx, cancel := context.WithTimeout(ctx, tcpEndpointDialTimeout)
+			conn, err := c.rdma.Dial(endpointCtx, ra)
+			cancel()
+			if err == nil {
+				c.clearRdmaDown(m.Addr)
+				return conn, c.rdma, nil
+			}
+			rerr = err
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		logger.Warnf("gcache rdma dial %v (%s) failed, falling back to tcp: %v", rdmaAddrs, c.rdma.Name(), rerr)
 		c.markRdmaDown(m.Addr)
 	}
 	// Multi-endpoint members (direct-ring fabrics expose one subnet per
