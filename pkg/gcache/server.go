@@ -25,6 +25,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/object"
@@ -132,8 +133,17 @@ func servPush(ctx context.Context, conn net.Conn, src ServerSource, key string, 
 	_ = writeResp(ctx, conn, WireRaw, bytes.NewReader(nil))
 }
 
+// serveSem bounds concurrent block-read allocations in serveBlock.
+var serveSem = make(chan struct{}, 16)
+
 // serveBlock resolves one key and writes the response frame.
 func servData(ctx context.Context, conn net.Conn, src ServerSource, key string, timeout time.Duration) {
+	select {
+	case serveSem <- struct{}{}:
+		defer func() { <-serveSem }()
+	case <-ctx.Done():
+		return
+	}
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	if err := serveBlock(ctx, conn, src, key); err != nil {
 		logger.Debugf("gcache serve %s: %v", key, err)
@@ -216,6 +226,8 @@ func sendError(ctx context.Context, conn net.Conn, cause error) error {
 // writerOnly hides io.ReaderFrom on net.Conn so io.CopyN cannot claim a
 // zero-copy path that ignores the context wrapper.
 type writerOnly struct{ w io.Writer }
+
+var _ sync.Mutex
 
 func (wo writerOnly) Write(p []byte) (int, error) { return wo.w.Write(p) }
 

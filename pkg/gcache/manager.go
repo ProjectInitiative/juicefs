@@ -22,7 +22,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"os"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -286,7 +289,63 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	m.wg.Add(1)
 	go m.heartbeatLoop(ctx)
+	m.wg.Add(1)
+	go m.memLogLoop(ctx)
 	return nil
+}
+
+func (m *Manager) memLogLoop(ctx context.Context) {
+	defer m.wg.Done()
+	tk := time.NewTicker(2 * time.Second)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			rss, anon, file := readProcMem()
+			cg := readCgroupMem()
+			logger.Infof("gcache mem: heapAlloc=%dM heapInuse=%dM heapSys=%dM goroutines=%d rss=%s anon=%s file=%s cgroup=%s",
+				ms.HeapAlloc>>20, ms.HeapInuse>>20, ms.HeapSys>>20, runtime.NumGoroutine(), rss, anon, file, cg)
+		}
+	}
+}
+
+func readProcMem() (rss, anon, file string) {
+	rss, anon, file = "?", "?", "?"
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		switch f[0] {
+		case "VmRSS:":
+			rss = f[1] + "k"
+		case "RssAnon:":
+			anon = f[1] + "k"
+		case "RssFile:":
+			file = f[1] + "k"
+		}
+	}
+	return
+}
+
+func readCgroupMem() string {
+	b, err := os.ReadFile("/sys/fs/cgroup/memory.current")
+	if err != nil {
+		return "?"
+	}
+	v, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil {
+		return "?"
+	}
+	return fmt.Sprintf("%dM", v>>20)
 }
 
 // acceptLoop serves one listener; shared by TCP and RDMA.
