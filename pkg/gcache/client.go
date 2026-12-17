@@ -47,7 +47,19 @@ type RingClient struct {
 	mu      sync.Mutex
 	failCnt map[string]int // peer addr -> consecutive failures
 	evicted map[string]time.Time
+	pool    map[string][]pooledConn
 }
+
+type pooledConn struct {
+	conn   net.Conn
+	tr     Transport
+	usedAt time.Time
+}
+
+const (
+	maxIdleConnsPerPeer = 16
+	maxIdleConnAge      = 30 * time.Second
+)
 
 // NewRingClient creates a client with per-request timeout and eviction
 // threshold (enterprise default: 65s, 31). selfUUID identifies this node
@@ -69,7 +81,67 @@ func NewRingClient(timeout time.Duration, maxFailures int, selfUUID string) *Rin
 		epState:     make(map[string]endpointState),
 		failCnt:     make(map[string]int),
 		evicted:     make(map[string]time.Time),
+		pool:        make(map[string][]pooledConn),
 	}
+}
+
+func (c *RingClient) poolKey(addr string, tr Transport) string {
+	if tr != nil {
+		return addr + "|" + tr.Name()
+	}
+	return addr
+}
+
+func (c *RingClient) takePooled(m Member) (net.Conn, Transport, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.pool) == 0 {
+		return nil, nil, false
+	}
+	st := c.epState[m.Addr]
+	preferRDMA := c.rdma != nil && (m.RdmaAddr != "" || len(m.RdmaAddrs) > 0) && !(st.rdmaDown && time.Since(st.downAt) < rdmaRetryInterval)
+	var keys []string
+	if preferRDMA {
+		keys = []string{c.poolKey(m.Addr, c.rdma)}
+	} else {
+		keys = []string{c.poolKey(m.Addr, c.tcp)}
+	}
+	now := time.Now()
+	for _, k := range keys {
+		list := c.pool[k]
+		for len(list) > 0 {
+			pc := list[len(list)-1]
+			list = list[:len(list)-1]
+			if now.Sub(pc.usedAt) > maxIdleConnAge {
+				_ = pc.conn.Close()
+				continue
+			}
+			c.pool[k] = list
+			return pc.conn, pc.tr, true
+		}
+		delete(c.pool, k)
+	}
+	return nil, nil, false
+}
+
+func (c *RingClient) putPooled(addr string, tr Transport, conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return
+	}
+	k := c.poolKey(addr, tr)
+	c.mu.Lock()
+	list := c.pool[k]
+	if len(list) >= maxIdleConnsPerPeer {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	c.pool[k] = append(list, pooledConn{conn: conn, tr: tr, usedAt: time.Now()})
+	c.mu.Unlock()
 }
 
 // isEvicted reports whether peer is currently evicted.
@@ -198,43 +270,60 @@ func (c *RingClient) fetchOnce(ctx context.Context, key string, members []Member
 	func() {
 		var conn net.Conn
 		var tr Transport
-		conn, tr, err = c.dialFailover(ctx, *m)
-		if err == nil {
+		var reused bool
+		for attempt := 0; attempt < 2; attempt++ {
+			if attempt == 0 {
+				conn, tr, reused = c.takePooled(*m)
+			} else {
+				reused = false
+			}
+			if !reused {
+				conn, tr, err = c.dialFailover(ctx, *m)
+				if err != nil {
+					err = fmt.Errorf("dial peer %s: %w", peer, err)
+					return
+				}
+			}
 			_ = conn.SetDeadline(time.Now().Add(c.timeout))
-			_ = tr // transport used (logging/metrics follow-up)
-		}
-		if err != nil {
-			err = fmt.Errorf("dial peer %s: %w", peer, err)
+			if err = c.sendReq(ctx, conn, key); err != nil {
+				_ = conn.Close()
+				if reused && ctx.Err() == nil {
+					continue
+				}
+				err = fmt.Errorf("send to peer %s: %w", peer, err)
+				return
+			}
+			var algo uint8
+			var xid uint32
+			var plen uint64
+			var isErr bool
+			algo, xid, plen, isErr, err = c.readRespHeader(ctx, conn)
+			if err != nil {
+				_ = conn.Close()
+				if reused && ctx.Err() == nil {
+					continue
+				}
+				err = fmt.Errorf("read from peer %s: %w", peer, err)
+				return
+			}
+			if isErr {
+				c.putPooled(peer, tr, conn)
+				c.MarkSuccess(peer) // peer answered; fetch-level failure, not peer failure
+				return              // err already holds the *errFrame
+			}
+			c.MarkSuccess(peer) // header OK; payload streams below
+			fetched = int64(plen)
+			reader = &payloadReader{
+				pool:      c,
+				peer:      peer,
+				tr:        tr,
+				conn:      conn,
+				remaining: int64(plen),
+				algo:      algo,
+				xid:       xid,
+				timeout:   c.timeout,
+			}
 			return
-		}
-		if err = c.sendReq(ctx, conn, key); err != nil {
-			_ = conn.Close()
-			err = fmt.Errorf("send to peer %s: %w", peer, err)
-			return
-		}
-		var algo uint8
-		var xid uint32
-		var plen uint64
-		var isErr bool
-		algo, xid, plen, isErr, err = c.readRespHeader(ctx, conn)
-		if err != nil {
-			_ = conn.Close()
-			err = fmt.Errorf("read from peer %s: %w", peer, err)
-			return
-		}
-		if isErr {
-			_ = conn.Close()
-			c.MarkSuccess(peer) // peer answered; fetch-level failure, not peer failure
-			return              // err already holds the *errFrame
-		}
-		c.MarkSuccess(peer) // header OK; payload streams below
-		fetched = int64(plen)
-		reader = &payloadReader{
-			conn:      conn,
-			remaining: int64(plen),
-			algo:      algo,
-			xid:       xid,
-			timeout:   c.timeout,
 		}
 	}()
 	observeFetch(peer, fetched, err, time.Since(start).Seconds())
@@ -366,11 +455,15 @@ func readFull(conn net.Conn, b []byte) error {
 // plen bytes, with a fresh per-Read deadline (payload transfer is not
 // bounded by the header deadline).
 type payloadReader struct {
+	pool      *RingClient
+	peer      string
+	tr        Transport
 	conn      net.Conn
 	remaining int64
 	algo      uint8
 	xid       uint32
 	timeout   time.Duration
+	readErr   error
 }
 
 func (p *payloadReader) Read(b []byte) (int, error) {
@@ -383,16 +476,16 @@ func (p *payloadReader) Read(b []byte) (int, error) {
 	}
 	n, err := p.conn.Read(b)
 	p.remaining -= int64(n)
+	if err != nil && err != io.EOF {
+		p.readErr = err
+	}
 	return n, err
 }
 
 func (p *payloadReader) Close() error {
-	// Best-effort drain of a small remainder so the peer sees a clean
-	// connection close; hard-close otherwise.
-	const maxDrain = 1 << 20
-	if p.remaining > 0 && p.remaining <= maxDrain {
-		_ = p.conn.SetReadDeadline(time.Now().Add(time.Second))
-		_, _ = io.CopyN(io.Discard, p, p.remaining)
+	if p.pool != nil && p.remaining == 0 && p.readErr == nil {
+		p.pool.putPooled(p.peer, p.tr, p.conn)
+		return nil
 	}
 	return p.conn.Close()
 }

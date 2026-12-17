@@ -15,12 +15,28 @@ package gcache
 #include <sys/socket.h>
 #include <unistd.h>
 
+static void rs_tune_opts(int fd) {
+#ifdef RDMA_SQSIZE
+	int sq = 128;
+	rsetsockopt(fd, SOL_RDMA, RDMA_SQSIZE, &sq, sizeof(sq));
+#endif
+#ifdef RDMA_RQSIZE
+	int rq = 128;
+	rsetsockopt(fd, SOL_RDMA, RDMA_RQSIZE, &rq, sizeof(rq));
+#endif
+#ifdef RDMA_IOMAPSIZE
+	int iomap = 0;
+	rsetsockopt(fd, SOL_RDMA, RDMA_IOMAPSIZE, &iomap, sizeof(iomap));
+#endif
+}
+
 static int rs_create_stream(int *err_out) {
 	int fd = rsocket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) {
 		*err_out = errno;
 		return -1;
 	}
+	rs_tune_opts(fd);
 	return fd;
 }
 
@@ -50,6 +66,7 @@ static int rs_listen_v4(uint32_t ip_net_order, uint16_t port_net_order, uint16_t
 	}
 	int one = 1;
 	rsetsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	rs_tune_opts(fd);
 
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof(sa));
@@ -142,12 +159,12 @@ static ssize_t rs_send(int fd, const void *buf, size_t len, int *err_out) {
 static void rs_graceful_close(int fd) {
 	rshutdown(fd, SHUT_WR);
 	char buf[256];
-	for (int i = 0; i < 20; i++) {
+	for (int i = 0; i < 4; i++) {
 		struct pollfd pfd;
 		pfd.fd = fd;
 		pfd.events = POLLIN;
 		pfd.revents = 0;
-		int n = rpoll(&pfd, 1, 25);
+		int n = rpoll(&pfd, 1, 10);
 		if (n <= 0) {
 			if (n < 0 && errno == EINTR) continue;
 			break;
@@ -405,7 +422,7 @@ func (c *rsocketConn) waitIO(events C.short, deadline time.Time) error {
 		if closed {
 			return net.ErrClosed
 		}
-		timeoutMs := 500
+		timeoutMs := 50
 		if !deadline.IsZero() {
 			rem := time.Until(deadline)
 			if rem <= 0 {
