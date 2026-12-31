@@ -323,13 +323,20 @@ func TestDecoratorExplicitLengthFullBlock(t *testing.T) {
 		t.Fatal("inner.Get must not be called when peer serves an explicit-length full block")
 	}
 
-	// A sub-block read (limit != blockSize) must still pass through.
+	// A sub-block read (limit != blockSize) now routes to the peer via MsgBlockRangeReq.
 	r, err = decorated.Get(context.Background(), key, 0, 64<<10)
 	if err != nil {
 		t.Fatalf("partial Get: %v", err)
 	}
+	got, err = io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
 	r.Close()
-	if inner.partialGets.Load() != 1 {
-		t.Fatalf("partial Get must hit inner exactly once, got %d", inner.partialGets.Load())
+	if !bytes.Equal(got, block[:64<<10]) {
+		t.Fatal("partial Get payload mismatch")
+	}
+	if inner.partialGets.Load() != 0 {
+		t.Fatalf("partial Get should be served by peer via MsgBlockRangeReq, inner hits=%d", inner.partialGets.Load())
 	}
 }

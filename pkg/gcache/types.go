@@ -76,8 +76,9 @@ const (
 	MsgBlockReq  uint8 = 0x01
 	MsgBlockResp uint8 = 0x02
 	MsgError     uint8 = 0x03
-	MsgBlockPush uint8 = 0x04 // client→server: store block bytes (--fill-group-cache)
-	MsgBlockDrop uint8 = 0x05 // client→server: drop cached copy of key (delete-broadcast)
+	MsgBlockPush     uint8 = 0x04 // client→server: store block bytes (--fill-group-cache)
+	MsgBlockDrop     uint8 = 0x05 // client→server: drop cached copy of key (delete-broadcast)
+	MsgBlockRangeReq uint8 = 0x06 // client→server: read [off, off+limit) from uncompressed block (plen=16: off u64, limit u64)
 )
 
 // Payload format flags carried in the response header 'algo' byte.

@@ -168,6 +168,12 @@ type ReadAtReader struct {
 // NewReadAtReader wraps a chunk ReadCloser for sequential reading.
 func NewReadAtReader(r ReadCloser) *ReadAtReader { return &ReadAtReader{r: r, eof: -1} }
 
+// ReadAt delegates random-offset reads directly to the underlying chunk
+// ReadCloser so gcache range requests avoid reading the full block.
+func (a *ReadAtReader) ReadAt(p []byte, off int64) (int, error) {
+	return a.r.ReadAt(p, off)
+}
+
 func (a *ReadAtReader) Read(p []byte) (int, error) {
 	if a.eof >= 0 && a.off >= a.eof {
 		return 0, io.EOF

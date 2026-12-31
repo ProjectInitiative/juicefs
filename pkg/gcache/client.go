@@ -256,8 +256,49 @@ func (c *RingClient) Fetch(ctx context.Context, group, key string, members []Mem
 	return nil, err2
 }
 
-// fetchOnce performs one request against the best candidate peer.
+// FetchRange retrieves [off, off+limit) of key from the owning ring peer
+// over the pooled connection. Used for sub-block reads (e.g. random 4 KiB
+// Engram lookups) on uncompressed volumes so they hit the RDMA cache ring
+// instead of falling through to object storage.
+func (c *RingClient) FetchRange(ctx context.Context, group, key string, off, limit int64, members []Member) (io.ReadCloser, error) {
+	if len(members) == 0 {
+		if c.kick != nil {
+			c.kick()
+		}
+		return nil, ErrNoMembers
+	}
+	r, err := c.fetchRangeOnce(ctx, key, off, limit, members)
+	if err == nil {
+		return r, nil
+	}
+	if err == errNoOwners && c.kick != nil {
+		c.kick()
+	}
+	if ctx.Err() != nil {
+		return nil, err
+	}
+	// Do not retry explicit server rejections (e.g. old peer or compressed volume).
+	var ef *errFrame
+	if errors.As(err, &ef) {
+		return nil, err
+	}
+	return c.fetchRangeOnce(ctx, key, off, limit, members)
+}
+
+func (c *RingClient) fetchRangeOnce(ctx context.Context, key string, off, limit int64, members []Member) (io.ReadCloser, error) {
+	return c.fetchWithSender(ctx, key, members, func(conn net.Conn) error {
+		return c.sendRangeReq(ctx, conn, key, off, limit)
+	})
+}
+
+// fetchOnce performs one full-block request against the best candidate peer.
 func (c *RingClient) fetchOnce(ctx context.Context, key string, members []Member) (io.ReadCloser, error) {
+	return c.fetchWithSender(ctx, key, members, func(conn net.Conn) error {
+		return c.sendReq(ctx, conn, key)
+	})
+}
+
+func (c *RingClient) fetchWithSender(ctx context.Context, key string, members []Member, send func(net.Conn) error) (io.ReadCloser, error) {
 	m := c.candidate(key, members, c.selfUUID)
 	if m == nil {
 		return nil, errNoOwners
@@ -285,7 +326,7 @@ func (c *RingClient) fetchOnce(ctx context.Context, key string, members []Member
 				}
 			}
 			_ = conn.SetDeadline(time.Now().Add(c.timeout))
-			if err = c.sendReq(ctx, conn, key); err != nil {
+			if err = send(conn); err != nil {
 				_ = conn.Close()
 				if reused && ctx.Err() == nil {
 					continue
@@ -354,6 +395,27 @@ func (c *RingClient) sendReq(ctx context.Context, conn net.Conn, key string) err
 		return err
 	}
 	return ctxSend(ctx, conn, []byte(key))
+}
+
+// sendRangeReq writes one MsgBlockRangeReq frame for [off, off+limit).
+func (c *RingClient) sendRangeReq(ctx context.Context, conn net.Conn, key string, off, limit int64) error {
+	_ = conn.SetDeadline(time.Now().Add(c.timeout))
+	hdr := make([]byte, headerLen)
+	hdr[0], hdr[1], hdr[2] = magic0, magic1, protoVer
+	hdr[3] = MsgBlockRangeReq
+	binary.LittleEndian.PutUint32(hdr[5:9], 0)
+	binary.LittleEndian.PutUint16(hdr[9:11], uint16(len(key)))
+	binary.LittleEndian.PutUint64(hdr[12:20], 16)
+	if err := ctxSend(ctx, conn, hdr); err != nil {
+		return err
+	}
+	if err := ctxSend(ctx, conn, []byte(key)); err != nil {
+		return err
+	}
+	var args [16]byte
+	binary.LittleEndian.PutUint64(args[0:8], uint64(off))
+	binary.LittleEndian.PutUint64(args[8:16], uint64(limit))
+	return ctxSend(ctx, conn, args[:])
 }
 
 // readRespHeader reads and validates the response header. For MsgError it

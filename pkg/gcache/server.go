@@ -78,7 +78,7 @@ func ServeConn(ctx context.Context, conn net.Conn, src ServerSource, timeout tim
 			return
 		}
 		switch hdr[3] {
-		case MsgBlockReq, MsgBlockPush, MsgBlockDrop:
+		case MsgBlockReq, MsgBlockPush, MsgBlockDrop, MsgBlockRangeReq:
 		default:
 			_ = sendError(ctx, conn, fmt.Errorf("bad request type 0x%x", hdr[3]))
 			return
@@ -95,6 +95,8 @@ func ServeConn(ctx context.Context, conn net.Conn, src ServerSource, timeout tim
 		switch hdr[3] {
 		case MsgBlockReq:
 			servData(ctx, conn, src, string(key), timeout)
+		case MsgBlockRangeReq:
+			servRange(ctx, conn, src, string(key), hdr, timeout)
 		case MsgBlockPush:
 			servPush(ctx, conn, src, string(key), hdr, timeout)
 		case MsgBlockDrop:
@@ -135,6 +137,72 @@ func servPush(ctx context.Context, conn net.Conn, src ServerSource, key string, 
 
 // serveSem bounds concurrent block-read allocations in serveBlock.
 var serveSem = make(chan struct{}, 16)
+
+// servRange serves a sub-block read [off, off+limit) directly from an
+// uncompressed cached block without reading or allocating the full block.
+func servRange(ctx context.Context, conn net.Conn, src ServerSource, key string, hdr []byte, timeout time.Duration) {
+	plen := binary.LittleEndian.Uint64(hdr[12:20])
+	if plen != 16 {
+		_ = sendError(ctx, conn, fmt.Errorf("invalid range payload length: %d", plen))
+		return
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	args := make([]byte, 16)
+	if _, err := io.ReadFull(conn, args); err != nil {
+		return
+	}
+	off := int64(binary.LittleEndian.Uint64(args[0:8]))
+	limit := int64(binary.LittleEndian.Uint64(args[8:16]))
+	if off < 0 || limit <= 0 || limit > maxBlockPayload {
+		_ = sendError(ctx, conn, fmt.Errorf("invalid range off=%d limit=%d", off, limit))
+		return
+	}
+	if src.CompressAlgo() != "none" {
+		_ = sendError(ctx, conn, errors.New("range read unsupported on compressed volume"))
+		return
+	}
+	select {
+	case serveSem <- struct{}{}:
+		defer func() { <-serveSem }()
+	case <-ctx.Done():
+		return
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if err := serveBlockRange(ctx, conn, src, key, off, int(limit)); err != nil {
+		logger.Debugf("gcache serve range %s [%d:+%d]: %v", key, off, limit, err)
+	}
+}
+
+func serveBlockRange(ctx context.Context, conn net.Conn, src ServerSource, key string, off int64, limit int) error {
+	r, err := src.LoadCached(key)
+	if errors.Is(err, os.ErrNotExist) {
+		r, err = src.FillFromStorage(withServerFill(ctx), key)
+	}
+	if err != nil {
+		return sendError(ctx, conn, err)
+	}
+	defer r.Close()
+
+	buf := make([]byte, limit)
+	var n int
+	if ra, ok := r.(io.ReaderAt); ok {
+		n, err = ra.ReadAt(buf, off)
+	} else {
+		if off > 0 {
+			if _, derr := io.CopyN(io.Discard, r, off); derr != nil && derr != io.EOF {
+				return sendError(ctx, conn, fmt.Errorf("seek cached block: %w", derr))
+			}
+		}
+		n, err = io.ReadFull(r, buf)
+	}
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return sendError(ctx, conn, fmt.Errorf("read cached range: %w", err))
+	}
+	if err := writeResp(ctx, conn, WireRaw, bytes.NewReader(buf[:n])); err != nil {
+		return fmt.Errorf("write range response: %w", err)
+	}
+	return nil
+}
 
 // serveBlock resolves one key and writes the response frame.
 func servData(ctx context.Context, conn net.Conn, src ServerSource, key string, timeout time.Duration) {
@@ -372,7 +440,8 @@ func NewRingStorage(inner object.ObjectStorage, rc *RingClient, members func(gro
 
 func (s *ringStorage) Get(ctx context.Context, key string, off, limit int64, getters ...object.AttrGetter) (io.ReadCloser, error) {
 	fullBlock := off == 0 && (limit == -1 || (s.blockSize > 0 && limit == s.blockSize))
-	if !fullBlock || isServerFill(ctx) {
+	rangeRead := !fullBlock && off >= 0 && limit > 0 && limit <= maxBlockPayload
+	if (!fullBlock && !rangeRead) || isServerFill(ctx) {
 		return s.inner.Get(ctx, key, off, limit, getters...)
 	}
 	members := s.members(s.group)
@@ -384,6 +453,15 @@ func (s *ringStorage) Get(ctx context.Context, key string, off, limit int64, get
 	if len(owner) == 0 || owner[0].UUID == s.selfUUID {
 		logger.Debugf("gcache %s self-owned by %s, reading from storage", key, s.selfUUID)
 		return s.inner.Get(ctx, key, off, limit, getters...)
+	}
+	if rangeRead {
+		logger.Debugf("gcache peer range fetch %s [%d:+%d] from %s", key, off, limit, owner[0].Addr)
+		r, err := s.rc.FetchRange(ctx, s.group, key, off, limit, members)
+		if err != nil {
+			logger.Debugf("gcache peer range fetch %s failed, falling back: %v", key, err)
+			return s.inner.Get(ctx, key, off, limit, getters...)
+		}
+		return r, nil
 	}
 	logger.Debugf("gcache peer fetch %s from %s", key, owner[0].Addr)
 	r, err := s.rc.Fetch(ctx, s.group, key, members)
