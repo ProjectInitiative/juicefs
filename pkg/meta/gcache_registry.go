@@ -133,7 +133,9 @@ type gcacheMembers struct {
 	GroupName string `xorm:"pk 'group_name' varchar(255) notnull"`
 	UUID      string `xorm:"pk 'uuid' varchar(64) notnull"`
 	Addr      string `xorm:"'addr' varchar(255) notnull"`
-	Addrs     string `xorm:"'addrs' varchar(1023) notnull default ''"` // comma-joined multi-rail endpoints
+	Addrs     string `xorm:"'addrs' varchar(1023) notnull default ''"`      // comma-joined multi-rail endpoints
+	RdmaAddr  string `xorm:"'rdma_addr' varchar(255) notnull default ''"`   // primary RDMA endpoint ("" = TCP-only)
+	RdmaAddrs string `xorm:"'rdma_addrs' varchar(1023) notnull default ''"` // comma-joined multi-rail RDMA endpoints
 	Weight    int    `xorm:"'weight' notnull"`
 	Version   string `xorm:"'version' varchar(64) notnull"`
 	TS        int64  `xorm:"'ts' notnull"` // unix seconds of last heartbeat
@@ -147,8 +149,8 @@ type upsertStmt struct {
 }
 
 var gcacheUpsert = upsertStmt{
-	pg:    "INSERT INTO %sgcache_members (group_name, uuid, addr, addrs, weight, version, ts) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (group_name, uuid) DO UPDATE SET addr = ?, addrs = ?, weight = ?, version = ?, ts = ?",
-	mysql: "INSERT INTO %sgcache_members (group_name, uuid, addr, addrs, weight, version, ts) VALUES (?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE addr = ?, addrs = ?, weight = ?, version = ?, ts = ?",
+	pg:    "INSERT INTO %sgcache_members (group_name, uuid, addr, addrs, rdma_addr, rdma_addrs, weight, version, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (group_name, uuid) DO UPDATE SET addr = ?, addrs = ?, rdma_addr = ?, rdma_addrs = ?, weight = ?, version = ?, ts = ?",
+	mysql: "INSERT INTO %sgcache_members (group_name, uuid, addr, addrs, rdma_addr, rdma_addrs, weight, version, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE addr = ?, addrs = ?, rdma_addr = ?, rdma_addrs = ?, weight = ?, version = ?, ts = ?",
 }
 
 // GcacheSQLRegistry implements gcache.Registry over a dbMeta engine
@@ -190,8 +192,11 @@ func newGcacheSQLRegistry(m *dbMeta) (*GcacheSQLRegistry, error) {
 func (r *GcacheSQLRegistry) ensureTable() error {
 	r.once.Do(func() {
 		err := r.db.Sync2(new(gcacheMembers))
-		if err != nil && strings.Contains(err.Error(), "Duplicate") {
-			err = nil
+		if err != nil {
+			msg := strings.ToLower(err.Error())
+			if strings.Contains(msg, "duplicate") || strings.Contains(msg, "already exists") {
+				err = nil
+			}
 		}
 		r.initErr = err
 	})
@@ -210,8 +215,8 @@ func (r *GcacheSQLRegistry) upsert(ctx context.Context, group string, self gcach
 	stmt = fmt.Sprintf(stmt, r.tablePrefix)
 	_, err := r.db.Context(ctx).
 		Exec(stmt,
-			group, self.UUID, self.Addr, strings.Join(self.Addrs, ","), self.Weight, self.Version, self.TS,
-			self.Addr, strings.Join(self.Addrs, ","), self.Weight, self.Version, self.TS)
+			group, self.UUID, self.Addr, strings.Join(self.Addrs, ","), self.RdmaAddr, strings.Join(self.RdmaAddrs, ","), self.Weight, self.Version, self.TS,
+			self.Addr, strings.Join(self.Addrs, ","), self.RdmaAddr, strings.Join(self.RdmaAddrs, ","), self.Weight, self.Version, self.TS)
 	return err
 }
 
@@ -248,14 +253,18 @@ func (r *GcacheSQLRegistry) List(ctx context.Context, group string) ([]gcache.Me
 	members := make([]gcache.Member, 0, len(rows))
 	for _, row := range rows {
 		m := gcache.Member{
-			UUID:    row.UUID,
-			Addr:    row.Addr,
-			Weight:  row.Weight,
-			Version: row.Version,
-			TS:      row.TS,
+			UUID:     row.UUID,
+			Addr:     row.Addr,
+			RdmaAddr: row.RdmaAddr,
+			Weight:   row.Weight,
+			Version:  row.Version,
+			TS:       row.TS,
 		}
 		if row.Addrs != "" {
 			m.Addrs = strings.Split(row.Addrs, ",")
+		}
+		if row.RdmaAddrs != "" {
+			m.RdmaAddrs = strings.Split(row.RdmaAddrs, ",")
 		}
 		members = append(members, m)
 	}

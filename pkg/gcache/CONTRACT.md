@@ -74,14 +74,14 @@ the rest. NOTE: `ReadCloser` here is `chunk.ReadCloser` (pkg/chunk/cache_manager
 * tkv impl: keys `<prefix>gcache/<group>/<uuid>`; range scan to list;
   ts-based pruning.
 * SQL impl (dbMeta: pgx / mysql / sqlite3): table `<tablePrefix>gcache_members`
-  (default `jfs_gcache_members`), columns `group_name`/`uuid`/`addr`/`weight`/
-  `version`/`ts`, PK (group_name, uuid). Created lazily via Sync2 on first
-  Register/List (sync.Once per registry). Heartbeat upsert — `ON CONFLICT
-  (group_name, uuid) DO UPDATE` for pgx/sqlite3, `ON DUPLICATE KEY UPDATE` for
-  mysql. List = SELECT WHERE group_name AND ts fresh, ORDER BY uuid, plus a
-  best-effort DELETE of stale rows (any group). Column is `group_name` (not
-  `group` — reserved word in postgres/mysql). Redis impl unchanged; tkv is
-  follow-up work.
+  (default `jfs_gcache_members`), columns `group_name`/`uuid`/`addr`/`addrs`/
+  `rdma_addr`/`rdma_addrs`/`weight`/`version`/`ts`, PK (group_name, uuid).
+  Created lazily via Sync2 on first Register/List (sync.Once per registry).
+  Heartbeat upsert — `ON CONFLICT (group_name, uuid) DO UPDATE` for
+  pgx/sqlite3, `ON DUPLICATE KEY UPDATE` for mysql. List = SELECT WHERE
+  group_name AND ts fresh, ORDER BY uuid, plus a best-effort DELETE of stale
+  rows (any group). Column is `group_name` (not `group` — reserved word in
+  postgres/mysql). Redis impl unchanged; tkv is follow-up work.
 
 ## 6. Wire protocol (v1)
 
