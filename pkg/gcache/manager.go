@@ -70,14 +70,13 @@ type Config struct {
 	RdmaAdvertise string        // advertised RDMA host:port ("" : rdmaTransport picks)
 }
 
-func autoC7Advertise(listenAddr string) (string, error) {
-	_, port, err := net.SplitHostPort(listenAddr)
-	if err != nil || port == "" {
-		port = "13910"
-	}
+// c7InterfaceIPv4s returns the IPv4 addresses of up C7/IB interfaces
+// (enp*, enP*, ib*). A package variable so tests can stub discovery on
+// hosts without C7 NICs.
+var c7InterfaceIPv4s = func() ([]net.IP, error) {
 	interfaces, err := net.Interfaces()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var names []string
 	for _, iface := range interfaces {
@@ -89,7 +88,7 @@ func autoC7Advertise(listenAddr string) (string, error) {
 		}
 	}
 	sort.Strings(names)
-	var addrs []string
+	var ips []net.IP
 	for _, name := range names {
 		iface, err := net.InterfaceByName(name)
 		if err != nil {
@@ -108,14 +107,138 @@ func autoC7Advertise(listenAddr string) (string, error) {
 				ip = value.IP
 			}
 			if ip4 := ip.To4(); ip4 != nil {
-				addrs = append(addrs, net.JoinHostPort(ip4.String(), port))
+				ips = append(ips, ip4)
 			}
 		}
 	}
-	if len(addrs) == 0 {
+	return ips, nil
+}
+
+func autoC7Advertise(listenAddr string) (string, error) {
+	_, port, err := net.SplitHostPort(listenAddr)
+	if err != nil || port == "" {
+		port = "13910"
+	}
+	ips, err := c7InterfaceIPv4s()
+	if err != nil {
+		return "", err
+	}
+	if len(ips) == 0 {
 		return "", fmt.Errorf("no C7 interface addresses found")
 	}
+	addrs := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		addrs = append(addrs, net.JoinHostPort(ip.String(), port))
+	}
 	return strings.Join(addrs, ";"), nil
+}
+
+// resolveTCPAdvertise computes the advertised TCP endpoints from the
+// configured --group-advertise value and the actual bound listener. "auto-c7"
+// derives C7 addresses from the *bound* listener port (not the requested
+// ListenAddr), so a bind-collision ephemeral port is advertised accurately.
+func resolveTCPAdvertise(advertise string, boundAddr net.Addr) (string, error) {
+	switch advertise {
+	case "auto-c7":
+		return autoC7Advertise(boundAddr.String())
+	case "":
+		if boundAddr == nil {
+			return "", nil
+		}
+		return boundAddr.String(), nil
+	default:
+		return advertise, nil
+	}
+}
+
+func splitEndpoints(s string) []string {
+	var out []string
+	for _, a := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' }) {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func isUnspecifiedHost(host string) bool {
+	if host == "" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsUnspecified()
+}
+
+// rewriteUnspecifiedRDMAHost replaces unspecified hosts (0.0.0.0, ::, or
+// empty) in an RDMA advertise list with the resolved TCP advertise hosts,
+// preserving each RDMA endpoint's bound port, the TCP host ordering, and
+// deduplicating. Explicit RDMA hosts are kept untouched.
+func rewriteUnspecifiedRDMAHost(rdmaAdv, tcpAdv string) string {
+	rdmaEps := splitEndpoints(rdmaAdv)
+	if len(rdmaEps) == 0 {
+		return rdmaAdv
+	}
+	var tcpHosts []string
+	seenHost := make(map[string]bool)
+	for _, ep := range splitEndpoints(tcpAdv) {
+		h, _, err := net.SplitHostPort(ep)
+		if err != nil || h == "" || isUnspecifiedHost(h) || seenHost[h] {
+			continue
+		}
+		seenHost[h] = true
+		tcpHosts = append(tcpHosts, h)
+	}
+	if len(tcpHosts) == 0 {
+		return rdmaAdv
+	}
+	var out []string
+	seen := make(map[string]bool)
+	add := func(ep string) {
+		if ep != "" && !seen[ep] {
+			seen[ep] = true
+			out = append(out, ep)
+		}
+	}
+	for _, ep := range rdmaEps {
+		h, p, err := net.SplitHostPort(ep)
+		if err != nil || !isUnspecifiedHost(h) {
+			add(ep)
+			continue
+		}
+		for _, th := range tcpHosts {
+			add(net.JoinHostPort(th, p))
+		}
+	}
+	if len(out) == 0 {
+		return rdmaAdv
+	}
+	return strings.Join(out, ";")
+}
+
+// resolveRDMAAdvertise computes the advertised RDMA endpoints from the
+// bound RDMA listener address (which reports 0.0.0.0:<port> for a wildcard
+// bind), the explicit RdmaAdvertise config, and the resolved TCP advertise
+// hosts. An explicit RdmaAdvertise is returned untouched. auto-c7 derives
+// C7 addresses from the real bound RDMA port. Otherwise unspecified RDMA
+// hosts are rewritten to the resolved TCP host(s) using the real bound RDMA
+// port.
+func resolveRDMAAdvertise(boundRDMAAddr, rdmaAdvertise, tcpAdvertise, tcpResolved string) string {
+	if rdmaAdvertise != "" && rdmaAdvertise != "auto-c7" {
+		return rdmaAdvertise
+	}
+	rdmaAdv := boundRDMAAddr
+	autoC7 := rdmaAdvertise == "auto-c7" || (rdmaAdvertise == "" && tcpAdvertise == "auto-c7")
+	if autoC7 {
+		if derived, derr := autoC7Advertise(boundRDMAAddr); derr == nil {
+			rdmaAdv = derived
+		} else {
+			logger.Warnf("gcache rdma auto-c7 advertise failed (%v), using %s", derr, boundRDMAAddr)
+		}
+	}
+	if rdmaAdvertise == "" {
+		rdmaAdv = rewriteUnspecifiedRDMAHost(rdmaAdv, tcpResolved)
+	}
+	return rdmaAdv
 }
 
 func (m *Manager) self(addr string) Member {
@@ -194,25 +317,23 @@ func (m *Manager) Start(ctx context.Context) error {
 			}
 			logger.Warnf("gcache listen %s failed, serving on ephemeral %s", m.cfg.ListenAddr, ln.Addr())
 		}
-		addr := m.cfg.AdvertiseAddr
-		if addr == "auto-c7" {
-			addr, err = autoC7Advertise(m.cfg.ListenAddr)
-			if err != nil {
-				m.cancel()
-				return fmt.Errorf("derive C7 advertise addresses: %w", err)
-			}
+		addr, err := resolveTCPAdvertise(m.cfg.AdvertiseAddr, ln.Addr())
+		if err != nil {
+			m.cancel()
+			return fmt.Errorf("derive C7 advertise addresses: %w", err)
+		}
+		if m.cfg.AdvertiseAddr == "auto-c7" {
 			logger.Infof("gcache advertising C7 endpoints %s", addr)
-		} else if addr == "" {
-			addr = ln.Addr().String()
 		}
 		m.mu.Lock()
 		m.addr = addr
+		m.addrs = nil
 		// Multi-endpoint advertise: separators "," or ";" — ";" exists so a
 		// multi-rail list survives the CSI driver's comma-split of the -o
 		// string (mount.juicefs parses -o options comma-separated).
-		if strings.ContainsAny(addr, ",;") {
-			m.addrs = strings.FieldsFunc(addr, func(r rune) bool { return r == ',' || r == ';' })
-			m.addr = m.addrs[0]
+		if endpoints := splitEndpoints(addr); len(endpoints) > 1 {
+			m.addrs = endpoints
+			m.addr = endpoints[0]
 		}
 		m.mu.Unlock()
 		m.wg.Add(1)
@@ -234,20 +355,8 @@ func (m *Manager) Start(ctx context.Context) error {
 				m.cancel()
 				return fmt.Errorf("rdma listen on %v: %w", m.cfg.RdmaNics, rerr)
 			}
-			rdmaAdv := rt.Addr()
-			if m.cfg.RdmaAdvertise == "auto-c7" || (m.cfg.RdmaAdvertise == "" && m.cfg.AdvertiseAddr == "auto-c7") {
-				if derived, derr := autoC7Advertise(rt.Addr()); derr == nil {
-					rdmaAdv = derived
-				} else {
-					logger.Warnf("gcache rdma auto-c7 advertise failed (%v), using %s", derr, rt.Addr())
-				}
-			}
-			var rdmaAddrs []string
-			for _, a := range strings.FieldsFunc(rdmaAdv, func(r rune) bool { return r == ',' || r == ';' }) {
-				if a = strings.TrimSpace(a); a != "" {
-					rdmaAddrs = append(rdmaAddrs, a)
-				}
-			}
+			rdmaAdv := resolveRDMAAdvertise(rt.Addr(), m.cfg.RdmaAdvertise, m.cfg.AdvertiseAddr, addr)
+			rdmaAddrs := splitEndpoints(rdmaAdv)
 			m.mu.Lock()
 			m.rdmaAddrs = rdmaAddrs
 			if len(rdmaAddrs) > 0 {
