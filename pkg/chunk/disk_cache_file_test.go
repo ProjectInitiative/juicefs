@@ -19,6 +19,7 @@ package chunk
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -373,6 +374,50 @@ func TestStageFooterRoundTrip(t *testing.T) {
 				var ft stageFooter
 				require.NoError(t, ft.unmarshal(cf))
 				require.Equal(t, tier, ft.Tier)
+			})
+		}
+	}
+}
+
+func TestCacheFileReadAtEOFAndBoundary(t *testing.T) {
+	dir := t.TempDir()
+	// 0x20000 reproduces the exact NewOffPage(0) panic from ReadAtReader+io.ReadAll;
+	// 786432 and 840640 reproduce the CsExtend truncation when rend%csBlock==0 > cf.length.
+	sizes := []int{0x20000, 786432, 840640, 102400}
+	for _, sz := range sizes {
+		data := make([]byte, sz)
+		utils.RandRead(data)
+		for _, level := range []string{CsNone, CsFull, CsShrink, CsExtend} {
+			name := fmt.Sprintf("sz%d_%s", sz, level)
+			t.Run(name, func(t *testing.T) {
+				hasCS := level != CsNone
+				path := writeStageFile(t, dir, name, data, 0, hasCS)
+				cf, err := openCacheFile(path, sz, level)
+				require.NoError(t, err)
+				defer cf.Close()
+
+				// Full sequential ReadAll via ReadAtReader (the gcache serveBlock path).
+				got, err := io.ReadAll(NewReadAtReader(cf))
+				require.NoError(t, err)
+				require.Equal(t, len(data), len(got))
+				require.Equal(t, data, got)
+
+				// Exact EOF and past-EOF must return (0, io.EOF) without panicking.
+				buf := make([]byte, 0xa000)
+				n, err := cf.ReadAt(buf, int64(sz))
+				require.Equal(t, 0, n)
+				require.ErrorIs(t, err, io.EOF)
+
+				n, err = cf.ReadAt(buf, int64(sz+16))
+				require.Equal(t, 0, n)
+				require.ErrorIs(t, err, io.EOF)
+
+				// Straddling EOF must return only data bytes (never checksum/footer bytes).
+				tail := 1024
+				n, err = cf.ReadAt(buf, int64(sz-tail))
+				require.Equal(t, tail, n)
+				require.ErrorIs(t, err, io.EOF)
+				require.Equal(t, data[sz-tail:], buf[:n])
 			})
 		}
 	}

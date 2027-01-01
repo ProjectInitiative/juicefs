@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
 
 	"github.com/juicedata/juicefs/pkg/utils"
@@ -193,26 +194,49 @@ func (cf *cacheFile) ReadAt(b []byte, off int64) (n int, err error) {
 	defer func() {
 		logger.Tracef("CacheFile readat returns n %d err %s", n, err)
 	}()
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if off < 0 {
+		return 0, fmt.Errorf("negative offset %d", off)
+	}
+	if off >= int64(cf.length) {
+		return 0, io.EOF
+	}
+	eof := false
+	if int64(len(b)) > int64(cf.length)-off {
+		b = b[:int64(cf.length)-off]
+		eof = true
+	}
 	if cf.csLevel == CsNone || cf.csLevel == CsFull && (off != 0 || len(b) != cf.length) {
-		return cf.File.ReadAt(b, off)
+		n, err = cf.File.ReadAt(b, off)
+		if err == nil && eof {
+			err = io.EOF
+		}
+		return
 	}
 	var rb = b     // read buffer
 	var roff = off // read offset
+	extended := false
 	if cf.csLevel == CsExtend {
 		roff = off / csBlock * csBlock
 		rend := int(off) + len(b)
 		if rend%csBlock != 0 {
 			rend = (rend/csBlock + 1) * csBlock
-			if rend > cf.length {
-				rend = cf.length
-			}
+		}
+		if rend > cf.length {
+			rend = cf.length
 		}
 		if size := rend - int(roff); size != len(b) {
+			extended = true
 			p := NewOffPage(size)
 			rb = p.Data
 			defer func() {
 				if err == nil {
 					n = copy(b, rb[off-roff:])
+					if eof {
+						err = io.EOF
+					}
 				} else {
 					n = 0
 				}
@@ -260,6 +284,9 @@ func (cf *cacheFile) ReadAt(b []byte, off int64) (n int, err error) {
 			err = fmt.Errorf("data checksum %d != expect %d", sum, expect)
 			break
 		}
+	}
+	if !extended && err == nil && eof {
+		err = io.EOF
 	}
 	return
 }

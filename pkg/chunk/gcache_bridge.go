@@ -131,6 +131,9 @@ func (cs *cachedStore) compressPayload(dst, src []byte) (int, error) {
 // volume-format (what storage.Get returns); bcache stores decompressed.
 func (cs *cachedStore) storePushed(ctx context.Context, key string, data []byte) error {
 	if cs.conf.Compress == "none" {
+		if size := parseObjOrigSize(key); size > 0 && len(data) != size {
+			return fmt.Errorf("pushed block %s size mismatch: got %d, want %d", key, len(data), size)
+		}
 		cs.bcache.cache(key, NewPage(data), true, !cs.conf.OSCache)
 		return nil
 	}
@@ -180,8 +183,8 @@ func (a *ReadAtReader) Read(p []byte) (int, error) {
 	}
 	n, err := a.r.ReadAt(p, a.off)
 	a.off += int64(n)
-	if n < len(p) && a.eof < 0 {
-		a.eof = a.off // first short read pins the file length
+	if (n < len(p) || err == io.EOF) && a.eof < 0 {
+		a.eof = a.off // pin file length on first short read or explicit EOF
 	}
 	if err == io.EOF && n > 0 {
 		// ReadAt may return n>0 with io.EOF; io.Readers may report EOF on the

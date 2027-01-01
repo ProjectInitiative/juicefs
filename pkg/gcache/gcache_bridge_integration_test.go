@@ -26,6 +26,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -157,5 +158,94 @@ func TestGcacheBridgeIntegration(t *testing.T) {
 	}
 	if !bytes.Equal(served, payload) {
 		t.Fatal("served bytes differ from seeded payload")
+	}
+}
+
+// TestGcacheBridgeDiskCacheCsExtendBoundaries exercises the real diskCache
+// CsExtend path through GcacheBridge + ServeConn + RingClient.Fetch for the
+// exact block sizes that previously panicked (0x20000 -> NewOffPage(0)) or
+// truncated (786432, 840640 -> rend%csBlock==0 > cf.length).
+func TestGcacheBridgeDiskCacheCsExtendBoundaries(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	mem, err := object.CreateStorage("mem", "", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := t.TempDir()
+	store := chunk.NewCachedStore(mem, chunk.Config{
+		BlockSize:         4 << 20,
+		CacheDir:          cacheDir,
+		CacheMode:         0600,
+		CacheSize:         64 << 20,
+		CacheChecksum:     chunk.CsExtend,
+		CacheScanInterval: time.Second * 300,
+		MaxUpload:         1,
+		MaxDownload:       16,
+		MaxRetries:        3,
+		PutTimeout:        time.Second * 5,
+		GetTimeout:        time.Second * 5,
+		AutoCreate:        true,
+		Compress:          "none",
+	}, nil)
+	bridge, err := chunk.NewGcacheBridge(store)
+	if err != nil {
+		t.Fatalf("NewGcacheBridge: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go ServeConn(ctx, conn, bridge, 5*time.Second)
+		}
+	}()
+
+	rc := NewRingClient(5*time.Second, 3, "self")
+	members := []Member{{UUID: "peer", Addr: ln.Addr().String(), Weight: 1, TS: time.Now().Unix()}}
+
+	for idx, sz := range []int{0x20000, 786432, 840640} {
+		key := fmt.Sprintf("chunks/1/1239/%d_%d_%d", 1239000+idx, idx, sz)
+		want := make([]byte, sz)
+		for i := range want {
+			want[i] = byte(i*17 + idx*31)
+		}
+		if err := mem.Put(ctx, key, bytes.NewReader(want)); err != nil {
+			t.Fatalf("put %s: %v", key, err)
+		}
+		// Seed the disk cache and wait for the async disk flush.
+		r, err := bridge.FillFromStorage(ctx, key)
+		if err != nil {
+			t.Fatalf("fill %s: %v", key, err)
+		}
+		_, _ = io.Copy(io.Discard, r)
+		_ = r.Close()
+		time.Sleep(150 * time.Millisecond)
+
+		// Fetch over the wire twice (warm disk cache path).
+		for attempt := 0; attempt < 2; attempt++ {
+			fr, err := rc.Fetch(ctx, "g", key, members)
+			if err != nil {
+				t.Fatalf("fetch %s attempt %d: %v", key, attempt, err)
+			}
+			got, err := io.ReadAll(fr)
+			_ = fr.Close()
+			if err != nil {
+				t.Fatalf("read %s attempt %d: %v", key, attempt, err)
+			}
+			if len(got) != len(want) || !bytes.Equal(got, want) {
+				t.Fatalf("key %s attempt %d mismatch: got %d bytes, want %d bytes", key, attempt, len(got), len(want))
+			}
+		}
 	}
 }

@@ -44,10 +44,11 @@ type RingClient struct {
 	rdma        Transport // nil => TCP-only
 	epState     map[string]endpointState
 
-	mu      sync.Mutex
-	failCnt map[string]int // peer addr -> consecutive failures
-	evicted map[string]time.Time
-	pool    map[string][]pooledConn
+	mu            sync.Mutex
+	failCnt       map[string]int // peer addr -> consecutive failures
+	evicted       map[string]time.Time
+	evictCooldown time.Duration // half-open probe interval for evicted peers
+	pool          map[string][]pooledConn
 }
 
 type pooledConn struct {
@@ -59,6 +60,10 @@ type pooledConn struct {
 const (
 	maxIdleConnsPerPeer = 16
 	maxIdleConnAge      = 30 * time.Second
+	// DefaultEvictCooldown bounds how long a peer stays evicted before a
+	// half-open probe retries it, preventing permanent eviction after a
+	// peer crash/restart.
+	DefaultEvictCooldown = 30 * time.Second
 )
 
 // NewRingClient creates a client with per-request timeout and eviction
@@ -79,9 +84,10 @@ func NewRingClient(timeout time.Duration, maxFailures int, selfUUID string) *Rin
 		tcp:         &TCPTransport{Timeout: timeout},
 		rdma:        nil,
 		epState:     make(map[string]endpointState),
-		failCnt:     make(map[string]int),
-		evicted:     make(map[string]time.Time),
-		pool:        make(map[string][]pooledConn),
+		failCnt:       make(map[string]int),
+		evicted:       make(map[string]time.Time),
+		evictCooldown: DefaultEvictCooldown,
+		pool:          make(map[string][]pooledConn),
 	}
 }
 
@@ -144,12 +150,25 @@ func (c *RingClient) putPooled(addr string, tr Transport, conn net.Conn) {
 	c.mu.Unlock()
 }
 
-// isEvicted reports whether peer is currently evicted.
+// isEvicted reports whether peer is currently evicted and still within its
+// cooldown window. Once the cooldown elapses, the peer is eligible for a
+// half-open probe so a recovered peer can rejoin via MarkSuccess instead of
+// staying evicted forever.
 func (c *RingClient) isEvicted(peer string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, ok := c.evicted[peer]
-	return ok
+	t, ok := c.evicted[peer]
+	if !ok {
+		return false
+	}
+	cd := c.evictCooldown
+	if cd <= 0 {
+		cd = DefaultEvictCooldown
+	}
+	if time.Since(t) >= cd {
+		return false
+	}
+	return true
 }
 
 // MarkSuccess clears the failure counter for peer; if it was evicted,
@@ -174,11 +193,14 @@ func (c *RingClient) MarkFailure(peer string) {
 	if metricFailures != nil {
 		metricFailures.WithLabelValues(peer).Inc()
 	}
+	if _, ok := c.evicted[peer]; ok {
+		// Half-open probe failed: push back the next retry window.
+		c.evicted[peer] = time.Now()
+		return
+	}
 	if c.failCnt[peer] >= c.maxFailures && c.failCnt[peer]%c.maxFailures == 0 {
-		if _, ok := c.evicted[peer]; !ok {
-			c.evicted[peer] = time.Now()
-			logger.Warnf("remove peer %s after %d failures in a row", peer, c.failCnt[peer])
-		}
+		c.evicted[peer] = time.Now()
+		logger.Warnf("remove peer %s after %d failures in a row", peer, c.failCnt[peer])
 	}
 }
 
